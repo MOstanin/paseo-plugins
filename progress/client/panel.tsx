@@ -1,4 +1,4 @@
-import { type PluginWorkspacePanelProps, useRpc, useWorkspace } from "@getpaseo/plugin/client";
+import { type PluginAgentPanelProps, type PluginWorkspacePanelProps, useAgent, useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { DeliverablesList } from "./deliverables";
 import { LauncherBanner, SkillBanner, useToolsState } from "./launcher";
@@ -44,23 +44,21 @@ type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
 const mono = () => (Platform.OS === "ios" ? "Menlo" : "monospace");
 
-type PanelProps = PluginWorkspacePanelProps & { openSettings(): void };
+type PanelProps = PluginAgentPanelProps & { openSettings(): void };
 
 export function ProgressPanel(props: PanelProps) {
-  return <WorkspaceProgress key={`${props.host.id}:${props.workspaceId}`} {...props} />;
+  const agentId = props.params.agentId;
+  return <WorkspaceProgress key={`${props.host.id}:${agentId}`} {...props} agentId={agentId} />;
 }
 
-function WorkspaceProgress({ theme, workspaceId, host, layout, navigation, openSettings }: PanelProps) {
+function WorkspaceProgress({ theme, workspaceId, host, layout, navigation, openSettings, agentId }: PanelProps & { agentId: string }) {
   const { messages: m } = useProgressLanguage();
   const colors = theme.colors;
-  const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
-  // Paseo marks the workspace running while any of its agents is. Since 0.11 a Claude
-  // agent waiting on background subagents counts as idle, so those subagents record
-  // progress themselves (see the skill).
-  const agentRunning = useWorkspace(workspaceId, (workspace) => workspace.status === "running") ?? false;
-  const query = useDashboard(host.id, workspaceId, directory);
+  // This chat's own turn, not the workspace: another chat in the same checkout can be idle.
+  const agentRunning = useAgent(agentId, (agent) => agent.status === "running") ?? false;
+  const query = useDashboard(host.id, workspaceId, agentId);
   const result = query.data ?? null;
-  useMarkPanelOpened(workspaceId, directory, Boolean(result?.configured && !result.panelOpened));
+  useMarkPanelOpened(host.id, workspaceId, agentId, Boolean(result?.configured && !result.panelOpened));
   const [narrow, setNarrow] = useState(false);
 
   return (
@@ -93,12 +91,14 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, navigation, openS
             agentRunning={agentRunning}
             compact={layout.compact}
             workspaceId={workspaceId}
+            hostId={host.id}
+            agentId={agentId}
             workspaceDirectory={result.root}
             file={result.file}
             navigation={navigation}
           />
         ) : null}
-        {result?.inRepo && directory ? <HistoryRow colors={colors} workspaceId={workspaceId} directory={directory} savedTo={result.savedTo} /> : null}
+        {result?.inRepo ? <HistoryRow colors={colors} workspaceId={workspaceId} agentId={agentId} savedTo={result.savedTo} /> : null}
       </ScrollView>
     </NarrowProvider>
   );
@@ -106,19 +106,19 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, navigation, openS
 
 // Once a run exists, opening the panel retires the "Progress" pill for
 // this worktree, now and after restarts.
-function useMarkPanelOpened(workspaceId: string, directory: string | null, needed: boolean) {
+function useMarkPanelOpened(hostId: string, workspaceId: string, agentId: string, needed: boolean) {
   const mark = useRpc(markPanelOpened);
   const sent = useRef(false);
   useEffect(() => {
-    if (!needed || !directory || sent.current) return;
+    if (!needed || !agentId || sent.current) return;
     sent.current = true;
     // Tell the pill only once the file exists, so its next poll agrees.
-    mark({ workspaceId, workspaceDirectory: directory })
-      .then(() => notePanelOpened(workspaceId))
+    mark({ workspaceId, agentId })
+      .then(() => notePanelOpened(hostId, agentId))
       .catch(() => {
         sent.current = false;
       });
-  }, [needed, directory, workspaceId, mark]);
+  }, [needed, agentId, hostId, workspaceId, mark]);
 }
 
 // Optical: the 24px button centers on a 20 to 21px title line.
@@ -214,6 +214,8 @@ function DashboardView({
   agentRunning,
   compact,
   workspaceId,
+  hostId,
+  agentId,
   workspaceDirectory,
   file,
   navigation,
@@ -225,6 +227,8 @@ function DashboardView({
   agentRunning: boolean;
   compact: boolean;
   workspaceId: string;
+  hostId: string;
+  agentId: string;
   workspaceDirectory: string;
   file: string;
   navigation: PluginWorkspacePanelProps["navigation"];
@@ -237,7 +241,7 @@ function DashboardView({
   const statusLine = statusLineState(dashboard, liveness);
   // Two columns when opened as a wide tab; one in the narrow Explorer pane.
   const [wide, setWide] = useState(false);
-  const attachmentContext = { workspaceId, workspaceDirectory, navigation };
+  const attachmentContext = { workspaceId, hostId, agentId, workspaceDirectory, navigation };
   const [openTicket, setOpenTicket] = useState<string | null>(null);
   return (
     <StaggerRoot>
@@ -415,6 +419,8 @@ function DashboardView({
                         deliverables={dashboard.deliverables}
                         now={now}
                         workspaceId={workspaceId}
+                        hostId={hostId}
+                        agentId={agentId}
                         workspaceDirectory={workspaceDirectory}
                         navigation={navigation}
                       />

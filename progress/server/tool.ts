@@ -19,9 +19,31 @@ function agentTool<Input extends z.ZodType>(
 }
 
 async function run(args: string[], { agent }: AgentToolContext): Promise<AgentToolResult> {
+  const refused = rejectScope(args);
+  if (refused) return { text: refused, isError: true };
   const lines: string[] = [];
-  const code = await runCli(args, { cwd: agent.cwd, agentId: agent.id, out: (line) => lines.push(line) });
+  // The chat is the agent. Its checkout is the cwd. A caller cannot pick another chat.
+  const code = await runCli(args, { cwd: agent.cwd, agentCwd: agent.cwd, agentId: agent.id, out: (line) => lines.push(line) });
   return { text: lines.join("\n"), isError: code !== 0 };
+}
+
+function withFilesFrom(args: string[], filesFrom: string | undefined): string[] {
+  if (!filesFrom) return args;
+  const flag = `--files-from=${filesFrom}`;
+  const end = args.indexOf("--");
+  if (end === -1) return [...args, flag];
+  return [...args.slice(0, end), flag, ...args.slice(end)];
+}
+
+const filesFromField = z.string().optional().describe("Folder local file paths are relative to. Does not change which chat is updated.");
+
+function rejectScope(args: string[]): string | null {
+  const end = args.indexOf("--");
+  const flags = end === -1 ? args : args.slice(0, end);
+  const blocked = flags.some(
+    (arg) => arg === "--chat" || arg.startsWith("--chat=") || arg === "--worktree" || arg === "--agent" || arg.startsWith("--agent="),
+  );
+  return blocked ? "The chat is this agent. Do not pass --chat, --worktree, or --agent." : null;
 }
 
 type Flags = Record<string, string | number | string[] | undefined>;
@@ -34,7 +56,7 @@ function commandArgs(command: string, positionals: string[], flags: Flags = {}):
 }
 
 // The command's --help summary, with its flags renamed to this tool's fields.
-const FIELD_FOR_FLAG: Record<string, string> = { estimate: "estimateMinutes", option: "options", file: "files" };
+const FIELD_FOR_FLAG: Record<string, string> = { estimate: "estimateMinutes", option: "options", file: "files", "files-from": "filesFrom" };
 function toolSummary(command: string): string {
   return commandSummary(command).replace(
     /--([a-z]+(?:-[a-z]+)*)/g,
@@ -45,7 +67,7 @@ function toolSummary(command: string): string {
 function commandTool<Input extends z.ZodType>(title: string, command: string, input: Input, args: (input: z.output<Input>) => string[]) {
   return agentTool({
     title: `Progress: ${title}`,
-    description: `Progress dashboard for this worktree in Paseo. ${toolSummary(command)}`,
+    description: `Progress dashboard for this chat in Paseo. ${toolSummary(command)}`,
     input,
     execute: (value, context) => run(args(value), context),
   });
@@ -93,9 +115,10 @@ const tools: Record<ProgressToolName, Tool> = {
       stage: z.string().optional().describe("The step in progress when it starts as working, like Build"),
       waitsFor: ticketId("A ticket this one can't start before").optional(),
       source: ticketSource.optional(),
+      filesFrom: filesFromField,
     }),
-    ({ title, estimateMinutes, status, stage, waitsFor, source }) =>
-      commandArgs("ticket add", [title], { estimate: estimateMinutes, status, stage, "waits-for": waitsFor, source }),
+    ({ title, estimateMinutes, status, stage, waitsFor, source, filesFrom }) =>
+      commandArgs("ticket add", [title], { estimate: estimateMinutes, status, stage, "waits-for": waitsFor, source, "files-from": filesFrom }),
   ),
   progress_ticket_update: commandTool(
     "Update ticket",
@@ -109,9 +132,10 @@ const tools: Record<ProgressToolName, Tool> = {
       note: z.string().optional(),
       waitsFor: z.string().optional().describe('A ticket this one can\'t start before, like T02; "" clears it'),
       source: z.string().optional().describe('Spec file path or http(s) link where the ticket is written up; "" clears it'),
+      filesFrom: filesFromField,
     }),
-    ({ id, status, stage, title, estimateMinutes, note, waitsFor, source }) =>
-      commandArgs("ticket update", [id], { status, stage, title, estimate: estimateMinutes, note, "waits-for": waitsFor, source }),
+    ({ id, status, stage, title, estimateMinutes, note, waitsFor, source, filesFrom }) =>
+      commandArgs("ticket update", [id], { status, stage, title, estimate: estimateMinutes, note, "waits-for": waitsFor, source, "files-from": filesFrom }),
   ),
   progress_question_ask: withNote(
     commandTool(
@@ -139,8 +163,9 @@ const tools: Record<ProgressToolName, Tool> = {
           )
           .optional(),
         ticket: ticketId("The ticket it's about").optional(),
+        filesFrom: filesFromField,
       }),
-      ({ title, question, options, recommend, big, background, files, ticket }) =>
+      ({ title, question, options, recommend, big, background, files, ticket, filesFrom }) =>
         commandArgs("question ask", [title, question], {
           option: options.map(({ letter, label, consequence }) => `${letter}=${label} | ${consequence}`),
           recommend,
@@ -148,6 +173,7 @@ const tools: Record<ProgressToolName, Tool> = {
           background,
           file: files?.map(({ target, label }) => (label ? `${target}=${label}` : target)),
           ticket,
+          "files-from": filesFrom,
         }),
     ),
     ANSWER_NOTE,
@@ -170,8 +196,9 @@ const tools: Record<ProgressToolName, Tool> = {
       target: z.string().describe("A file or folder path, or an http(s) link"),
       ticket: ticketId("The ticket it belongs to").optional(),
       kind: z.enum(DELIVERABLE_KINDS).optional(),
+      filesFrom: filesFromField,
     }),
-    ({ title, target, ticket, kind }) => commandArgs("deliverable add", [title, target], { ticket, kind }),
+    ({ title, target, ticket, kind, filesFrom }) => commandArgs("deliverable add", [title, target], { ticket, kind, "files-from": filesFrom }),
   ),
   progress_activity_add: commandTool(
     "Log activity",
@@ -186,21 +213,28 @@ const tools: Record<ProgressToolName, Tool> = {
   paseo_progress: agentTool({
     title: "Progress",
     description: [
-      "Record progress for this worktree on the Progress panel in Paseo. Works like the paseo-progress command:",
+      "Record progress for this chat on the Progress panel in Paseo. Works like the paseo-progress command:",
       'pass its arguments as a list, like ["ticket", "add", "Fix login", "--estimate", "30"].',
       'Pass ["--help"] to list the commands, or add "--help" after any command for its options.',
     ].join(" "),
-    input: z.object({ args: z.array(z.string()).min(1).describe("Arguments for paseo-progress, one per item") }),
+    input: z.object({
+      args: z.array(z.string()).min(1).describe("Arguments for paseo-progress, one per item"),
+      filesFrom: filesFromField,
+    }),
     // install-launcher writes a program wherever it's told, such as a git hook,
     // so only the user installs it. Every other command writes only in
     // Progress's own folder and the run-history folder the user chose.
-    execute: async ({ args }, context) =>
-      args[0] === "install-launcher"
-        ? {
-            text: "Agents can't install the paseo-progress command. The user installs it with Install command in the Progress panel.",
-            isError: true,
-          }
-        : run(args, context),
+    execute: async ({ args, filesFrom }, context) => {
+      const refused = rejectScope(args);
+      if (refused) return { text: refused, isError: true };
+      if (args[0] === "install-launcher") {
+        return {
+          text: "Agents can't install the paseo-progress command. The user installs it with Install command in the Progress panel.",
+          isError: true,
+        };
+      }
+      return run(withFilesFrom(args, filesFrom), context);
+    },
   }),
 };
 

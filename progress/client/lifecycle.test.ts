@@ -18,6 +18,7 @@ test("registers the Progress panel and a Command Center item that opens it as a 
   ]);
   const [item] = h.commandItems;
   assert.equal(item.title, "Open Progress");
+  assert.equal(item.context, "agent", "Command Center runs for the selected agent");
   item.onSelect({ openPanel: (id: string, options?: object) => h.client.openPanel(id, { workspaceId: "w", ...options }) });
   assert.deepEqual(plain(h.openedPanels), [{ id: "progress", workspaceId: "w", location: "explorer" }], "Command Center opens the panel in Explorer");
   assert.deepEqual(
@@ -61,12 +62,12 @@ test("the panel polls only once the workspace directory is known and shares one 
   const h = clientHarness(directory);
   const { dashboardQueryOptions, POLL_MS } = h.load("client/dashboard-query.ts");
   let calls = 0;
-  const fetchDashboard = async (input: { workspaceDirectory: string }) => {
+  const fetchDashboard = async (input: { agentId: string }) => {
     calls++;
-    return { configured: false, dashboard: { run: null, tickets: [], workspaceDirectory: input.workspaceDirectory } };
+    return { configured: false, dashboard: { run: null, tickets: [], agentId: input.agentId } };
   };
   assert.equal(dashboardQueryOptions(fetchDashboard, "host", "w", null).enabled, false);
-  const options = dashboardQueryOptions(fetchDashboard, "host", "w", "/w");
+  const options = dashboardQueryOptions(fetchDashboard, "host", "w", "agent-a");
   assert.equal(options.enabled, true);
   assert.equal(options.refetchInterval, POLL_MS);
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -75,7 +76,7 @@ test("the panel polls only once the workspace directory is known and shares one 
   const stops = [first.subscribe(() => {}), second.subscribe(() => {})];
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(calls, 1);
-  assert.equal((first.getCurrentResult().data as any)?.dashboard.workspaceDirectory, "/w");
+  assert.equal((first.getCurrentResult().data as any)?.dashboard.agentId, "agent-a");
   for (const stop of stops) stop();
   cache.clear();
 });
@@ -155,14 +156,9 @@ test("an agent's composer shows a pill while its workspace has questions waiting
   h.responses["progress.attention"] = attentionWith(2, 1);
   const stop = contributePills(h.client);
   h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }, { agent: { id: "idle", workspaceId: "other" } }]);
-  h.workspaces.bootstrap([
-    { id: "w", workspaceDirectory: "/w", projectRootPath: "/w" },
-    { id: "other", workspaceDirectory: "/other", projectRootPath: "/other" },
-    { id: "no-agents", workspaceDirectory: "/none", projectRootPath: "/none" },
-  ]);
   await h.flush();
-  const readDirectories = new Set(h.requests.map((request) => request.input.workspaceDirectory));
-  assert.ok(!readDirectories.has("/none"), "workspaces without agents are not read");
+  const readAgents = new Set(h.requests.map((request) => request.input.agentId));
+  assert.deepEqual([...readAgents].toSorted(), ["a", "idle"], "only agents are read");
   const active = () => h.registrations.filter((entry) => !entry.removed) as unknown as Array<{ agentId: string; placement: string; button: any }>;
   assert.equal(active().length, 2, "one pill per agent in a workspace that needs attention");
   const pill = active().find((entry) => entry.agentId === "a");
@@ -170,8 +166,8 @@ test("an agent's composer shows a pill while its workspace has questions waiting
   assert.equal(pill?.button.label, "2Q · 1 stuck");
   assert.equal(pill?.button.behavior.kind, "popover", "the pill opens a popover with the questions");
   // The popover's Open Progress button opens the panel in Explorer.
-  pill?.button.behavior.Content({ workspaceId: "w", close() {} }).props.children.props.openPanel();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.openedPanels)), [{ id: "progress", workspaceId: "w", location: "explorer" }]);
+  pill?.button.behavior.Content({ context: "agent", workspaceId: "w", agentId: "a", close() {} }).props.children.props.openPanel();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.openedPanels)), [{ id: "progress", workspaceId: "w", agentId: "a", location: "explorer" }]);
 
   h.responses["progress.attention"] = attentionWith(1, 0);
   await h.tick(PILL_POLL_MS);
@@ -194,7 +190,6 @@ test("a workspace without a progress file never shows a pill", async () => {
   h.responses["progress.attention"] = { configured: false, questions: 0, stuck: 0, run: "closed", panelOpened: false };
   const stop = h.load("client/pills.tsx").contributePills(h.client);
   h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }]);
-  h.workspaces.bootstrap([{ id: "w", workspaceDirectory: "/w", projectRootPath: "/w" }]);
   await h.flush();
   assert.equal(h.registrations.length, 0);
   stop();
@@ -206,7 +201,6 @@ test("a worktree with nothing going on is checked every 30 seconds instead of ev
   h.responses["progress.attention"] = { configured: false, questions: 0, stuck: 0, run: "closed", panelOpened: false };
   const stop = contributePills(h.client);
   h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }]);
-  h.workspaces.bootstrap([{ id: "w", workspaceDirectory: "/w", projectRootPath: "/w" }]);
   await h.flush();
   const reads = () => h.requests.filter((request) => request.name === "progress.attention").length;
   const before = reads();
@@ -224,7 +218,6 @@ test("an agent update checks a worktree whose last run is closed, so a new run's
   h.responses["progress.attention"] = attentionWith(0, 0);
   const stop = contributePills(h.client);
   h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }]);
-  h.workspaces.bootstrap([{ id: "w", workspaceDirectory: "/w", projectRootPath: "/w" }]);
   await h.flush();
   const reads = () => h.requests.filter((request) => request.name === "progress.attention").length;
   const before = reads();
@@ -249,14 +242,13 @@ test("a run shows a Progress pill until the panel is opened, then never again", 
   h.responses["progress.attention"] = openRun(false);
   const stop = contributePills(h.client);
   h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }]);
-  h.workspaces.bootstrap([{ id: "w", workspaceDirectory: "/w", projectRootPath: "/w" }]);
   await h.flush();
   const active = () => h.registrations.filter((entry) => !entry.removed) as unknown as Array<{ button: any }>;
   assert.equal(active()[0]?.button.label, "Progress");
   active()[0].button.behavior.onPress();
   assert.deepEqual(
     JSON.parse(JSON.stringify(h.openedPanels)),
-    [{ id: "progress", workspaceId: "w", location: "explorer" }],
+    [{ id: "progress", workspaceId: "w", agentId: "a", location: "explorer" }],
     "pressing it opens the panel in Explorer",
   );
 
@@ -269,12 +261,39 @@ test("a run shows a Progress pill until the panel is opened, then never again", 
   await h.flush();
   assert.equal(active()[0]?.button.label, "Progress", "and hand it back while the panel hasn't been opened");
 
-  notePanelOpened("w");
+  notePanelOpened("", "a");
   assert.equal(active().length, 0, "opening the panel removes it at once");
   h.responses["progress.attention"] = openRun(true);
   await h.tick(PILL_POLL_MS);
   await h.flush();
   assert.equal(active().length, 0);
+  stop();
+});
+
+test("opening one chat does not retire another chat's in-flight poll", async () => {
+  const h = clientHarness(directory);
+  const { contributePills } = h.load("client/pills.tsx");
+  const { notePanelOpened } = h.load("client/panel-opened.ts");
+  let release: (value: ReturnType<typeof openRun>) => void = () => {};
+  h.responses["progress.attention"] = new Promise((resolve) => {
+    release = resolve;
+  });
+  const stop = contributePills(h.client);
+  h.agents.bootstrap([
+    { agent: { id: "chat-a", workspaceId: "w", hostId: "host" } },
+    { agent: { id: "chat-b", workspaceId: "w", hostId: "host" } },
+  ]);
+  await h.flush();
+  assert.equal(h.requests.filter((request) => request.name === "progress.attention").length, 2);
+  notePanelOpened("host", "chat-a");
+  release(openRun(false));
+  await h.flush();
+  const active = () => h.registrations.filter((entry) => !entry.removed) as unknown as Array<{ agentId: string; button: { label: string } }>;
+  assert.deepEqual(
+    active().map((entry) => entry.agentId),
+    ["chat-b"],
+    "chat A was opened while its poll was in flight; chat B still shows the run",
+  );
   stop();
 });
 
@@ -284,12 +303,11 @@ test("on a phone, an open run keeps a Progress pill that opens the panel in Expl
   h.responses["progress.attention"] = attentionWith(0, 0, { open: true, panelOpened: true });
   const stop = contributePills(h.client);
   h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }]);
-  h.workspaces.bootstrap([{ id: "w", workspaceDirectory: "/w", projectRootPath: "/w" }]);
   await h.flush();
   const active = () => h.registrations.filter((entry) => !entry.removed) as unknown as Array<{ button: any }>;
   assert.equal(active()[0]?.button.label, "Progress", "shown even after the panel has been opened");
   active()[0].button.behavior.onPress();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.openedPanels)), [{ id: "progress", workspaceId: "w", location: "explorer" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.openedPanels)), [{ id: "progress", workspaceId: "w", agentId: "a", location: "explorer" }]);
   stop();
 });
 

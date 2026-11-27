@@ -29,8 +29,19 @@ const httpUrl = z.url().refine((value) => /^https?:\/\//i.test(value), "Use an H
 
 // Something attached to a question: a local path or a web link.
 export const fileLinkSchema = z
-  .object({ path: text.optional(), url: httpUrl.optional(), label: text.optional() })
-  .refine((file) => Boolean(file.path) !== Boolean(file.url), "Give a path or a URL");
+  .object({
+    path: text.optional(),
+    url: httpUrl.optional(),
+    label: text.optional(),
+    // The checkout this path was recorded in, when it is not the chat's primary.
+    // Absent on a primary-checkout path and on every URL. Never written into a repo export.
+    origin: text.optional(),
+    // dev:ino of that checkout when it was recorded. A later folder at the same path does not match.
+    originId: text.optional(),
+  })
+  .refine((file) => Boolean(file.path) !== Boolean(file.url), "Give a path or a URL")
+  .refine((file) => !file.origin || Boolean(file.path), "An origin belongs to a path")
+  .refine((file) => !file.originId || Boolean(file.origin), "An origin id belongs to an origin");
 export type FileLink = z.infer<typeof fileLinkSchema>;
 
 export const DELIVERABLE_KINDS = ["file", "folder", "report", "screenshot", "link"] as const;
@@ -130,10 +141,15 @@ export const eventSchema = z.discriminatedUnion("type", [
       title: text,
       path: text.optional(),
       url: httpUrl.optional(),
+      // The checkout this path was recorded in, when it is not the chat's primary.
+      origin: text.optional(),
+      originId: text.optional(),
       ticket: text.optional(),
       kind: z.enum(DELIVERABLE_KINDS).optional(),
     })
-    .refine((event) => Boolean(event.path) !== Boolean(event.url), "A deliverable has a path or a URL"),
+    .refine((event) => Boolean(event.path) !== Boolean(event.url), "A deliverable has a path or a URL")
+    .refine((event) => !event.origin || Boolean(event.path), "An origin belongs to a path")
+    .refine((event) => !event.originId || Boolean(event.origin), "An origin id belongs to an origin"),
   z.object({ ...base, type: z.literal("deliverable.remove"), id: text }),
   z.object({ ...base, type: z.literal("activity.add"), id: text, text, ticket: text.optional() }),
   z.object({ ...base, type: z.literal("activity.update"), id: text, text }),

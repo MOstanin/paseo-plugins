@@ -119,13 +119,14 @@ export async function handleSkillStatus() {
 
 // SKILL.md's frontmatter holds one-line fields; only the description is shown.
 export function skillDocument(text: string): { markdown: string; description: string } {
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  const normalized = text.replaceAll("\r\n", "\n");
+  const frontmatter = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
   const description =
     /^description:[ \t]*(.*)$/m
       .exec(frontmatter?.[1] ?? "")?.[1]
       .trim()
       .replace(/^(["'])(.*)\1$/, "$2") ?? "";
-  return { markdown: text.slice(frontmatter?.[0].length ?? 0).trimStart(), description };
+  return { markdown: normalized.slice(frontmatter?.[0].length ?? 0).trimStart(), description };
 }
 
 export async function handleReadSkill() {

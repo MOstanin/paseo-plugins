@@ -11,9 +11,9 @@ import { z } from "zod";
 import { type Answer, answerMessage, answerSchema, type AnswerState, ANSWER_STATES, type GivenAnswer, sameAnswer, type SendResult } from "../shared/answers.ts";
 import type { Dashboard, Question } from "../shared/dashboard.ts";
 import type { answerSettings } from "../shared/settings.ts";
-import { findRoot } from "./paths.ts";
 import { readProgress } from "./progress-file.ts";
-import { findStore, stateRoot } from "./store.ts";
+import { findChatStore } from "./scope.ts";
+import { stateRoot } from "./store.ts";
 import { writeFileIn } from "./system.ts";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -21,26 +21,22 @@ type AgentHandle = ReturnType<Paseo["agents"]["ref"]>;
 
 type Trigger = "press" | "press-now" | "turn-ended" | "turn-canceled";
 
-const FILE_NAME = "answers.json";
+// Separate from the older per-checkout answers.json, which this queue never reads or writes.
+const FILE_NAME = "answers-by-chat.json";
 // Catches a turn that ended while the plugin wasn't listening.
 export const RETRY_MS = 10_000;
 
 const savedSchema = z.strictObject({
-  root: z.string(),
+  ownerId: z.string(),
   workspaceId: z.string(),
   questionId: z.string(),
   askedAt: z.string(),
   answer: answerSchema,
   state: z.enum(ANSWER_STATES),
 });
-type Saved = z.infer<typeof savedSchema>;
-type Entry = Saved & { agentId?: string };
+type Entry = z.infer<typeof savedSchema>;
 
-function toSaved({ root, workspaceId, questionId, askedAt, answer, state }: Entry): Saved {
-  return { root, workspaceId, questionId, askedAt, answer, state };
-}
-
-export type AnswerTarget = { workspaceId: string; workspaceDirectory: string; questionId: string; askedAt: string };
+export type AnswerTarget = { workspaceId: string; agentId: string; questionId: string; askedAt: string };
 
 export class AnswerQueue {
   private entries: Entry[] = [];
@@ -64,20 +60,19 @@ export class AnswerQueue {
   // `now` skips the wait for the turn to end.
   send(target: AnswerTarget, answer: Answer, now = false): Promise<SendResult> {
     return this.run(async () => {
-      const root = findRoot(target.workspaceDirectory);
-      const question = await openQuestion(root, target);
+      const question = await openQuestion(target.agentId, target);
       if (!question) return "closed";
-      if (!question.agentId || !answerMessage(question, answer)) return "gone";
-      const before = this.find(root, target);
+      // The author is whoever the open question names now, and that has to be this chat.
+      if (question.agentId !== target.agentId || !answerMessage(question, answer)) return "gone";
+      const before = this.find(target.agentId, target);
       if (before?.state === "sent" && sameAnswer(before.answer, answer)) return "sent";
       const entry: Entry = {
-        root,
+        ownerId: target.agentId,
         workspaceId: target.workspaceId,
         questionId: target.questionId,
         askedAt: target.askedAt,
         answer,
         state: "queued",
-        agentId: question.agentId,
       };
       this.entries = [...this.entries.filter((other) => other !== before), entry];
       const result = await this.deliver([entry], now || (await this.whenWorking()) === "now" ? "press-now" : "press");
@@ -88,7 +83,7 @@ export class AnswerQueue {
 
   cancel(target: AnswerTarget): Promise<void> {
     return this.run(async () => {
-      const entry = this.find(findRoot(target.workspaceDirectory), target);
+      const entry = this.find(target.agentId, target);
       if (!entry || entry.state === "sent") return;
       this.drop(entry);
       await this.save();
@@ -115,14 +110,14 @@ export class AnswerQueue {
   retry(): Promise<void> {
     if (!this.paseo || !this.entries.some((entry) => entry.state === "queued")) return Promise.resolve();
     return this.run(async () => {
-      const agents = new Set(this.entries.flatMap((entry) => (entry.state === "queued" && entry.agentId ? [entry.agentId] : [])));
-      for (const agentId of agents) await this.deliver(this.waitingFor(agentId), "turn-ended");
+      const owners = new Set(this.entries.flatMap((entry) => (entry.state === "queued" ? [entry.ownerId] : [])));
+      for (const ownerId of owners) await this.deliver(this.waitingFor(ownerId), "turn-ended");
       await this.save();
     });
   }
 
-  given(root: string, question: Question): GivenAnswer | undefined {
-    const entry = this.find(root, { questionId: question.id, askedAt: question.askedAt });
+  given(ownerId: string, question: Question): GivenAnswer | undefined {
+    const entry = this.find(ownerId, { questionId: question.id, askedAt: question.askedAt });
     return entry && { answer: entry.answer, state: entry.state };
   }
 
@@ -132,12 +127,12 @@ export class AnswerQueue {
     return result;
   }
 
-  private find(root: string, { questionId, askedAt }: Pick<AnswerTarget, "questionId" | "askedAt">): Entry | undefined {
-    return this.entries.find((entry) => entry.root === root && entry.questionId === questionId && entry.askedAt === askedAt);
+  private find(ownerId: string, { questionId, askedAt }: Pick<AnswerTarget, "questionId" | "askedAt">): Entry | undefined {
+    return this.entries.find((entry) => entry.ownerId === ownerId && entry.questionId === questionId && entry.askedAt === askedAt);
   }
 
-  private waitingFor(agentId: string): Entry[] {
-    return this.entries.filter((entry) => entry.state === "queued" && entry.agentId === agentId);
+  private waitingFor(ownerId: string): Entry[] {
+    return this.entries.filter((entry) => entry.state === "queued" && entry.ownerId === ownerId);
   }
 
   private drop(entry: Entry): void {
@@ -150,8 +145,9 @@ export class AnswerQueue {
     const going: Entry[] = [];
     for (const entry of entries) {
       // Answered in the chat, withdrawn, or left behind by a new run meanwhile.
-      const question = await openQuestion(entry.root, entry);
-      const message = question?.agentId === entry.agentId && question ? answerMessage(question, entry.answer) : null;
+      const question = await openQuestion(entry.ownerId, entry);
+      // A turn ending in this chat only sends a question that chat still owns.
+      const message = question?.agentId === entry.ownerId && question ? answerMessage(question, entry.answer) : null;
       if (message) {
         messages.push(message);
         going.push(entry);
@@ -164,7 +160,7 @@ export class AnswerQueue {
     };
     try {
       if (!this.paseo) return "queued";
-      const agent = this.paseo.agents.ref(going[0].agentId!);
+      const agent = this.paseo.agents.ref(going[0].ownerId);
       const found = await agent.refresh();
       // Paseo would bring an archived agent back. The progress file names the
       // agent, and another workspace's agent has no business with this answer.
@@ -194,11 +190,11 @@ export class AnswerQueue {
   }
 
   private async save(): Promise<void> {
-    const open = await Promise.all(this.entries.map((entry) => openQuestion(entry.root, entry).catch(() => undefined)));
+    const open = await Promise.all(this.entries.map((entry) => openQuestion(entry.ownerId, entry).catch(() => undefined)));
     // An answer is done with once the agent has recorded it or a new run left its question behind.
     this.entries = this.entries.filter((_, index) => open[index]);
     // Only for this user to read. The answer still goes out when it can't be saved.
-    await writeFileIn(stateRoot(this.home), FILE_NAME, `${JSON.stringify(this.entries.map(toSaved))}\n`, { atomic: true, mode: 0o600 }).catch(() => {});
+    await writeFileIn(stateRoot(this.home), FILE_NAME, `${JSON.stringify(this.entries)}\n`, { atomic: true, mode: 0o600 }).catch(() => {});
   }
 }
 
@@ -213,14 +209,14 @@ function nextStep({ status, pendingPermissions }: Pick<AgentHandle, "status" | "
   return trigger === "turn-canceled" || status === "closed" ? "held" : "send";
 }
 
-async function openQuestion(root: string, { questionId, askedAt }: Pick<AnswerTarget, "questionId" | "askedAt">): Promise<Question | undefined> {
-  const { dashboard } = await readProgress(findStore(root).directory);
+async function openQuestion(ownerId: string, { questionId, askedAt }: Pick<AnswerTarget, "questionId" | "askedAt">): Promise<Question | undefined> {
+  const { dashboard } = await readProgress(findChatStore(ownerId).directory);
   return dashboard.questions.open.find((question) => question.id === questionId && question.askedAt === askedAt);
 }
 
 // The dashboard with the user's answer on each open question that has one.
-export function withAnswers(dashboard: Dashboard, root: string, queue?: AnswerQueue): { dashboard: Dashboard; key: string } {
-  const given = dashboard.questions.open.map((question) => queue?.given(root, question));
+export function withAnswers(dashboard: Dashboard, ownerId: string, queue?: AnswerQueue): { dashboard: Dashboard; key: string } {
+  const given = dashboard.questions.open.map((question) => queue?.given(ownerId, question));
   if (!given.some(Boolean)) return { dashboard, key: "" };
   const open = dashboard.questions.open.map((question, index) => (given[index] ? { ...question, given: given[index] } : question));
   return { dashboard: { ...dashboard, questions: { ...dashboard.questions, open } }, key: JSON.stringify(given) };

@@ -188,6 +188,13 @@ export function clientHarness(pluginDirectory, modules = {}) {
         entry.removed = true;
       };
     },
+    addAgentPanel(panel) {
+      const entry = { ...panel, removed: false };
+      panels.push(entry);
+      return () => {
+        entry.removed = true;
+      };
+    },
     addFilePanel(panel) {
       const entry = { ...panel, removed: false };
       filePanels.push(entry);

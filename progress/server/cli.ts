@@ -1,7 +1,7 @@
 // The command agents run to record progress. Each command appends one event
 // to the worktree's progress file and prints what it recorded.
 import { realpathSync, statSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isSettled, type Dashboard, type NextIds, type Ticket } from "../shared/dashboard.ts";
@@ -11,6 +11,7 @@ import { appendProgress, InvalidEvent, readLatestRun, readProgress, type EventDr
 import { outside, progressRoot } from "./paths.ts";
 import { installLauncher } from "./launcher.ts";
 import { findStore, saveRunCopy } from "./store.ts";
+import { ensurePrimary, findChatStore, locateNewFile, readPrimary, saveChatCopy } from "./scope.ts";
 import { readQuestionMode } from "./question-mode.ts";
 import { dashboardText } from "../shared/show.ts";
 import { formatMinutes } from "../shared/format.ts";
@@ -22,8 +23,11 @@ export interface CliOptions {
   now?: () => Date;
   out?: (line: string) => void;
   // The Paseo agent running the command, recorded on each event it writes.
+  // Inside Paseo this is also the chat the dashboard belongs to.
   agentId?: string;
   agentCwd?: string;
+  // Explicit older dashboard, one per checkout. Not implied by a missing chat id.
+  worktree?: boolean;
 }
 
 class UsageError extends Error {}
@@ -44,7 +48,8 @@ interface Command {
     cwd: string;
     root: string;
     mode: QuestionMode;
-  }): { event: EventDraft; message: string };
+    place(target: string): Promise<{ path: string; origin?: string }>;
+  }): { event: EventDraft; message: string } | Promise<{ event: EventDraft; message: string }>;
 }
 
 const USAGE_NAME = "paseo-progress";
@@ -96,14 +101,14 @@ const URL_PATTERN = /^[a-z][a-z\d+.-]*:\/\//i;
 // "path/to/file.png=Before and after" → root-relative path and optional label.
 // "https://example.com/?q=1=Preview" → URL and label: an "=" right after a
 // query key belongs to the URL.
-function parseFile(raw: string, cwd: string, root: string) {
+async function parseFile(raw: string, place: (target: string) => Promise<{ path: string; origin?: string }>) {
   const isUrl = URL_PATTERN.test(raw);
   let index = isUrl ? raw.lastIndexOf("=") : raw.indexOf("=");
   if (isUrl) while (index !== -1 && /[?&][^=&#]*$/.test(raw.slice(0, index))) index = raw.lastIndexOf("=", index - 1);
   const target = (index === -1 ? raw : raw.slice(0, index)).trim();
   const label = index === -1 ? undefined : raw.slice(index + 1).trim() || undefined;
   if (!target) throw new UsageError(`--file needs a path or URL, got "${raw}".`);
-  if (!isUrl) return { path: rootRelative(target, cwd, root), label };
+  if (!isUrl) return { ...(await place(target)), label };
   if (!/^https?:\/\//i.test(target)) throw new UsageError("Only http(s) URLs are supported; give local files as a path.");
   return { url: target, label };
 }
@@ -228,18 +233,19 @@ const commands: Record<string, Command> = {
       stage: { type: "string" },
       "waits-for": { type: "string" },
       source: { type: "string" },
+      "files-from": { type: "string" },
     },
-    run({ positionals, values, state, cwd, root }) {
+    async run({ positionals, values, state, place }) {
       const waitsFor = values["waits-for"] === undefined ? undefined : existingTicket(state, stringOption(values["waits-for"])).id;
       const title = required(positionals[0], "ticket title");
       const estimateMin = minutesOption(values.estimate, "estimate");
       if (estimateMin === undefined) throw new UsageError("Missing --estimate <minutes>.");
-      const source = values.source === undefined ? undefined : parseFile(String(values.source), cwd, root);
+      const source = values.source === undefined ? undefined : await parseFile(String(values.source), place);
       const stage = stringOption(values.stage)?.trim() || undefined;
       const id = state.nextIds.ticket;
       return {
         event: { type: "ticket.add", id, title, estimateMin, status: statusOption(values.status), stage, waitsFor, source },
-        message: `Added ${id}: ${title} (${formatMinutes(estimateMin)})${stage ? `, stage ${stage}` : ""}${waitsFor ? `, waits for ${waitsFor}` : ""}${source ? `, source ${source.path ?? source.url}` : ""}`,
+        message: `Added ${id}: ${title} (${formatMinutes(estimateMin)})${stage ? `, stage ${stage}` : ""}${waitsFor ? `, waits for ${waitsFor}` : ""}${source ? `, source ${"path" in source ? source.path : source.url}` : ""}`,
       };
     },
   },
@@ -254,8 +260,9 @@ const commands: Record<string, Command> = {
       note: { type: "string" },
       "waits-for": { type: "string" },
       source: { type: "string" },
+      "files-from": { type: "string" },
     },
-    run({ positionals, values, state, cwd, root }) {
+    async run({ positionals, values, state, place }) {
       const ticket = existingTicket(state, positionals[0]);
       const rawWaitsFor = values["waits-for"] === undefined ? undefined : String(values["waits-for"]).trim();
       const waitsFor = rawWaitsFor === undefined || rawWaitsFor === "" ? rawWaitsFor : existingTicket(state, rawWaitsFor).id;
@@ -275,7 +282,7 @@ const commands: Record<string, Command> = {
         stage: stringOption(values.stage),
         note: stringOption(values.note),
         waitsFor,
-        source: values.source === undefined ? undefined : String(values.source).trim() === "" ? ("" as const) : parseFile(String(values.source), cwd, root),
+        source: values.source === undefined ? undefined : String(values.source).trim() === "" ? ("" as const) : await parseFile(String(values.source), place),
       };
       const changes = Object.entries(event).filter(([key, value]) => key !== "type" && key !== "id" && value !== undefined);
       if (!changes.length) throw new UsageError("Nothing to change. Pass --status, --stage, --title, --estimate, --note, --waits-for, or --source.");
@@ -302,8 +309,9 @@ const commands: Record<string, Command> = {
       file: { type: "string", multiple: true },
       "raised-by": { type: "string" },
       ticket: { type: "string" },
+      "files-from": { type: "string" },
     },
-    run({ positionals, values, state, cwd, root, mode }) {
+    async run({ positionals, values, state, place, mode }) {
       const title = required(positionals[0], "short title");
       const ticket = values.ticket === undefined ? undefined : existingTicket(state, stringOption(values.ticket));
       const question = required(positionals[1], "question");
@@ -327,7 +335,7 @@ const commands: Record<string, Command> = {
           mode,
           big,
           background: stringOption(values.background),
-          files: listOption(values.file).length ? listOption(values.file).map((raw) => parseFile(raw, cwd, root)) : undefined,
+          files: listOption(values.file).length ? await Promise.all(listOption(values.file).map((raw) => parseFile(raw, place))) : undefined,
           raisedBy: stringOption(values["raised-by"]),
           ticket: ticket?.id,
         },
@@ -369,10 +377,16 @@ const commands: Record<string, Command> = {
   "question update": {
     usage: `question update <id> [--recommend <letter or word>] [--background <text>] [--question <text>] [--file <path or http(s) URL>[=<label>] ...]`,
     summary: "Add detail to a question: change your recommendation while it's open, replace its background or wording, or add files. Its reference stays.",
-    options: { recommend: { type: "string" }, background: { type: "string" }, question: { type: "string" }, file: { type: "string", multiple: true } },
-    run({ positionals, values, state, cwd, root, mode }) {
+    options: {
+      recommend: { type: "string" },
+      background: { type: "string" },
+      question: { type: "string" },
+      file: { type: "string", multiple: true },
+      "files-from": { type: "string" },
+    },
+    async run({ positionals, values, state, place, mode }) {
       const question = existingQuestion(state, positionals[0]);
-      const files = listOption(values.file).map((raw) => parseFile(raw, cwd, root));
+      const files = await Promise.all(listOption(values.file).map((raw) => parseFile(raw, place)));
       let recommend: string | undefined;
       if (values.recommend !== undefined) {
         if (question.answer) throw new UsageError(`${question.id} was already answered, so its recommendation can't change.`);
@@ -410,8 +424,8 @@ const commands: Record<string, Command> = {
   "deliverable add": {
     usage: `deliverable add "<title>" <path or http(s) URL> [--ticket <id>] [--kind ${DELIVERABLE_KINDS.join("|")}]`,
     summary: `Add something the user can review. Paths are relative to where you run the command. Prints its id (D1, D2, ...). An HTML deliverable opens in Paseo's sandboxed preview, which blocks everything from the web, so put its CSS in the page and embed images as data URIs. In the preview, storage APIs and navigator.clipboard throw an error. The alert, confirm, prompt and window.open calls and form submits do nothing. One syntax error stops a whole script.`,
-    options: { ticket: { type: "string" }, kind: { type: "string" } },
-    run({ positionals, values, state, cwd, root }) {
+    options: { ticket: { type: "string" }, kind: { type: "string" }, "files-from": { type: "string" } },
+    async run({ positionals, values, state, cwd, place }) {
       const title = required(positionals[0], "deliverable title");
       const target = required(positionals[1], "path or URL");
       const ticket = values.ticket === undefined ? undefined : existingTicket(state, stringOption(values.ticket));
@@ -427,7 +441,7 @@ const commands: Record<string, Command> = {
           type: "deliverable.add",
           id,
           title,
-          ...(isUrl ? { url: target } : { path: rootRelative(target, cwd, root) }),
+          ...(isUrl ? { url: target } : await place(target)),
           ticket: ticket?.id,
           kind: (kind as (typeof DELIVERABLE_KINDS)[number] | undefined) ?? guessKind(target, isUrl, cwd),
         },
@@ -523,7 +537,8 @@ function rootRelative(target: string, cwd: string, root: string): string {
   const inside = relative(root, absolute);
   const suffix = target.endsWith("/") || statSync(absolute, { throwIfNoEntry: false })?.isDirectory() ? "/" : "";
   if (!inside) return "./";
-  return outside(inside) ? absolute + suffix : inside + suffix;
+  // The log stores `/` so a checkout on Windows and one on another system name the same file.
+  return outside(inside) ? absolute + suffix : `${inside.split(sep).join("/")}${suffix}`;
 }
 
 function guessKind(target: string, isUrl: boolean, cwd: string): (typeof DELIVERABLE_KINDS)[number] {
@@ -550,7 +565,8 @@ function help(): string {
   return [
     `Usage: ${USAGE_NAME} <command>`,
     "",
-    `Records progress for this worktree, shown by the Progress panel in Paseo. The file lives outside the repo, so git never sees it.`,
+    `Records progress for one Paseo chat. Inside Paseo the chat is the running agent; on its own, pass --chat <agent-id>.`,
+    `--worktree keeps the older per-checkout dashboard. The file lives outside the repo, so git never sees it.`,
     `Add --help after any command for its options.`,
     "",
     ...Object.values(commands).flatMap((command) => [`  ${command.usage}`, `      ${command.summary}`]),
@@ -561,10 +577,57 @@ function help(): string {
   ].join("\n");
 }
 
+const SCOPE_MESSAGE =
+  "Name this chat with --chat <agent-id>, or pass --worktree for the older per-checkout dashboard. Progress does not guess a checkout.";
+
+function takeScope(argv: string[]): { argv: string[]; chat?: string; worktree: boolean } {
+  const rest: string[] = [];
+  let chat: string | undefined;
+  let worktree = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    // Positionals after `--` are data, including a title that looks like a scope flag.
+    if (arg === "--") {
+      rest.push(...argv.slice(i));
+      break;
+    }
+    if (arg === "--worktree") {
+      worktree = true;
+      continue;
+    }
+    if (arg === "--chat" || arg.startsWith("--chat=")) {
+      const value = arg === "--chat" ? argv[++i] : arg.slice("--chat=".length);
+      if (!value || value.startsWith("-")) throw new UsageError("Missing the chat id after --chat.");
+      if (chat) throw new UsageError("Pass --chat once.");
+      chat = value;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { argv: rest, chat, worktree };
+}
+
 export async function runCli(argv: string[], options: CliOptions): Promise<number> {
   const out = options.out ?? ((line: string) => console.log(line));
   const now = options.now ?? (() => new Date());
-  const [first, second] = argv;
+  let scoped: { argv: string[]; chat?: string; worktree: boolean };
+  try {
+    scoped = takeScope(argv);
+  } catch (error) {
+    out(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+  if ((options.worktree || scoped.worktree) && scoped.chat) {
+    out("Pass --chat or --worktree, not both.");
+    return 1;
+  }
+  if (!options.worktree && !scoped.worktree && options.agentId && scoped.chat && scoped.chat !== options.agentId) {
+    out("This chat is already selected. Do not pass a different --chat.");
+    return 1;
+  }
+  const worktreeMode = options.worktree || scoped.worktree;
+  const chatId = worktreeMode ? undefined : options.agentId || scoped.chat;
+  const [first, second] = scoped.argv;
   if (!first || first === "--help" || first === "-h" || first === "help") {
     out(help());
     return first ? 0 : 1;
@@ -575,11 +638,16 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
       return 0;
     }
     if (first === "show") {
-      const root = progressRoot(options.cwd, options.agentCwd);
-      const store = await findStore(root);
+      if (!chatId && !worktreeMode) {
+        out(SCOPE_MESSAGE);
+        return 1;
+      }
+      const root = worktreeMode ? progressRoot(options.cwd, options.agentCwd) : ((await readPrimary(findChatStore(chatId!).directory)) ?? "");
+      const store = worktreeMode ? await findStore(root) : findChatStore(chatId!);
       const { dashboard } = await readProgress(store.directory, now());
       const added = addedByOthersText(addedByOthers(await readLatestRun(store.directory), dashboard, options.agentId), dashboard);
-      out(`Worktree: ${root}\n${modeLine(await readQuestionMode())}\n\n${dashboardText(dashboard, now().getTime())}${added}`);
+      const heading = worktreeMode ? `Worktree: ${root}` : `Chat: ${chatId}${root ? `\nCheckout: ${root}` : ""}`;
+      out(`${heading}\n${modeLine(await readQuestionMode())}\n\n${dashboardText(dashboard, now().getTime())}${added}`);
       return 0;
     }
     const target = resolve(options.cwd, (argv[1] ?? DEFAULT_LAUNCHER).replace(/^~(?=$|\/)/, homedir()));
@@ -592,7 +660,7 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
     out(`Unknown command: ${[first, second].filter(Boolean).join(" ")}\n\n${help()}`);
     return 1;
   }
-  const rest = argv.slice(twoWord ? 2 : 1);
+  const rest = scoped.argv.slice(twoWord ? 2 : 1);
   if (rest.includes("--help") || rest.includes("-h")) {
     out(`Usage: ${USAGE_NAME} ${command.usage}\n\n${command.summary}`);
     return 0;
@@ -604,22 +672,38 @@ export async function runCli(argv: string[], options: CliOptions): Promise<numbe
     } catch (error) {
       throw new UsageError((error as Error).message);
     }
-    const root = progressRoot(options.cwd, options.agentCwd);
-    const store = await findStore(root);
+    if (!chatId && !worktreeMode) throw new UsageError(SCOPE_MESSAGE);
+    const root = worktreeMode ? progressRoot(options.cwd, options.agentCwd) : "";
+    const store = worktreeMode ? await findStore(root) : findChatStore(chatId!);
     const mode = await readQuestionMode();
+    const from = parsed.values["files-from"];
+    const fileCwd = typeof from === "string" && from.trim() ? resolve(options.cwd, from) : options.cwd;
+    let primary = root;
     const message = await appendProgress(
       store.directory,
       now,
-      (state) => {
+      async (state) => {
+        if (chatId) {
+          // A tool or the agent's own process may record the checkout. A bare --chat may not invent one from the shell.
+          if (options.agentId === chatId) primary = await ensurePrimary(store.directory, options.agentCwd || options.cwd);
+          else {
+            const recorded = await readPrimary(store.directory);
+            if (!recorded) throw new UsageError("This chat has no checkout yet. Run the first command from the agent.");
+            primary = await ensurePrimary(store.directory, recorded);
+          }
+        }
         const finished = state.dashboard.run?.finished;
         if (finished && command !== commands.start) {
           throw new UsageError(`The run "${state.dashboard.run!.title}" is finished. Start new work with: ${USAGE_NAME} start "<title>"`);
         }
-        const { event, message: summary } = command.run({ positionals: parsed.positionals, values: parsed.values, state, cwd: options.cwd, root, mode });
+        const place = chatId
+          ? (target: string) => locateNewFile(target, fileCwd, primary)
+          : async (target: string) => ({ path: rootRelative(target, fileCwd, root) });
+        const { event, message: summary } = await command.run({ positionals: parsed.positionals, values: parsed.values, state, cwd: fileCwd, root: chatId ? primary : root, mode, place });
         const added = command === commands.start ? "" : addedByOthersText(addedByOthers(state.events, state.dashboard, options.agentId), state.dashboard);
         return { event: { ...event, by: options.agentId }, result: `${summary}${added}` };
       },
-      (text) => saveRunCopy(root, text),
+      (text) => (chatId ? saveChatCopy(primary, text, chatId) : saveRunCopy(root, text)),
     );
     out(message);
     return 0;

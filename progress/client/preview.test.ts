@@ -161,12 +161,14 @@ function renderMarkdown({ markdown, truncated = false, ownScroll = false, latche
   });
   messages = h.load("client/i18n.ts").messagesFor("en");
   const { PreviewContent, markdownFloor, roomForContent } = h.load("client/preview.tsx");
-  const doc = { ref: "D1", title: "Report", path: "docs/report.md" };
+  const doc = { ref: "D1", title: "Report", path: "docs/report.md", revision: "rev-1" };
   const longCalls: boolean[] = [];
   const preview = PreviewContent({
     colors: { surface0: "#000000", surface1: "#000000" },
     attachment: doc,
     workspaceId: "w",
+    hostId: "host",
+    agentId: "chat",
     workspaceDirectory: "/w",
     fullScreen: false,
     leftFullScreen: false,
@@ -214,7 +216,7 @@ test("a Markdown file drawn taller than the dialog latches long; one that fits d
   wrapper!.props.onLayout({ nativeEvent: { layout: { height: room - 50 } } });
   assert.deepEqual(latches(), [], "Paseo's first empty layout and a height that fits leave it alone");
   wrapper!.props.onLayout({ nativeEvent: { layout: { height: room * 2 } } });
-  assert.deepEqual(latches(), [[["progress", "preview-long", "w", "D1", "docs/report.md"], true]]);
+  assert.deepEqual(latches(), [[["progress", "preview-long", "host", "chat", "D1", "rev-1"], true]]);
 });
 
 test("a latched Markdown file stays long and isn't measured again", () => {
@@ -328,4 +330,153 @@ test("a PDF shows how much of it has arrived while it loads", () => {
   const pdf = renderPdf({ isPending: true, isFetching: true }, 0.4);
   assert.ok(pdf.text.includes("Loading PDF, 40%"));
   assert.equal(pdf.frame, undefined);
+});
+
+test("two chats keep separate previews, and the first piece carries the file identity", async () => {
+  const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
+  const keys: unknown[][] = [];
+  const pending: Promise<unknown>[] = [];
+  let messages: unknown;
+  const h = clientHarness(directory, {
+    react: {
+      ...React,
+      useState: (initial: unknown) => [initial, () => {}],
+      useRef: (current: unknown) => ({ current }),
+      useEffect() {},
+      useMemo: (make: () => unknown) => make(),
+      useContext: () => ({ locale: "en", messages }),
+    },
+    "react-native": { Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 800, height: 600 }) },
+    "@tanstack/react-query": {
+      useQueryClient: () => ({ setQueryData() {} }),
+      useQuery: (options: { queryKey: unknown[]; queryFn?: () => Promise<unknown> }) => {
+        keys.push(options.queryKey);
+        if (options.queryKey[1] === "preview" && options.queryFn) pending.push(options.queryFn());
+        return { isPending: true, isPlaceholderData: false, isFetching: false };
+      },
+    },
+    "@getpaseo/plugin/client": {
+      useRpc: (contract: { name: string }) => async (input: Record<string, unknown>) => {
+        calls.push({ name: contract.name, input });
+        if (contract.name === "progress.deliverable.preview") return { kind: "pdf", bytes: 4, identity: `rev-${input.agentId}` };
+        if (contract.name === "progress.deliverable.piece") {
+          return { data: Buffer.from("abcd").toString("base64"), bytes: 4, identity: input.identity };
+        }
+        return { canOpen: false };
+      },
+    },
+    "@getpaseo/plugin/client/ui": { Icon: () => null, ScrollView: () => null, useToast: () => ({}), copyText: async () => {}, Markdown: () => null },
+  });
+  messages = h.load("client/i18n.ts").messagesFor("en");
+  const pieces = h.load("client/pieces.ts");
+  pieces.browser.atob = (data: string) => Buffer.from(data, "base64").toString("latin1");
+  pieces.browser.Blob = class {
+    constructor(_parts: Uint8Array[], _options: { type: string }) {}
+  };
+  const { PreviewContent } = h.load("client/preview.tsx");
+  const props = {
+    colors: { surface0: "#000", surface1: "#111" },
+    workspaceId: "w",
+    workspaceDirectory: "/repo",
+    fullScreen: false,
+    leftFullScreen: false,
+    ownScroll: false,
+    onFullScreen() {},
+    onLong() {},
+    onOpenOnHost() {},
+    onCopyPath() {},
+    onOpenEntry() {},
+  };
+  const shot = { ref: "D1", title: "Clip", path: "clip.pdf", revision: "file-a" };
+  PreviewContent({ ...props, hostId: "host", agentId: "chat-a", attachment: shot });
+  PreviewContent({ ...props, hostId: "host", agentId: "chat-b", attachment: shot });
+  PreviewContent({ ...props, hostId: "host", agentId: "chat-a", attachment: { ...shot, revision: "file-b" } });
+  const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+  const loadingKeys = keys.filter((key) => key[1] === "preview-loading").map((key) => key.slice(2));
+  assert.deepEqual(plain(loadingKeys), [
+    ["host", "chat-a", "D1", "file-a"],
+    ["host", "chat-b", "D1", "file-a"],
+    ["host", "chat-a", "D1", "file-b"],
+  ]);
+  await Promise.all(pending);
+  const previewKeys = keys.filter((key) => key[1] === "preview");
+  assert.deepEqual(
+    plain(previewKeys.map((key) => key.slice(2))),
+    [
+      ["host", "chat-a", "D1", "file-a"],
+      ["host", "chat-b", "D1", "file-a"],
+      ["host", "chat-a", "D1", "file-b"],
+    ],
+  );
+  assert.deepEqual(
+    calls
+      .filter((call) => call.name === "progress.deliverable.piece")
+      .map((call) => [call.input.agentId, call.input.offset, call.input.identity]),
+    [
+      ["chat-a", 0, "rev-chat-a"],
+      ["chat-b", 0, "rev-chat-b"],
+      ["chat-a", 0, "rev-chat-a"],
+    ],
+  );
+});
+
+test("reopening a folder child without a revision fetches again", () => {
+  const seen = new Set<string>();
+  const fetches: string[] = [];
+  let messages: unknown;
+  const h = clientHarness(directory, {
+    react: {
+      ...React,
+      useState: (initial: unknown) => [initial, () => {}],
+      useRef: (current: unknown) => ({ current }),
+      useEffect() {},
+      useMemo: (make: () => unknown) => make(),
+      useContext: () => ({ locale: "en", messages }),
+    },
+    "react-native": { Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 800, height: 600 }) },
+    "@tanstack/react-query": {
+      useQueryClient: () => ({ setQueryData() {} }),
+      useQuery: (options: { queryKey: unknown[]; queryFn?: () => Promise<unknown>; gcTime?: number }) => {
+        if (options.queryKey[1] === "preview") {
+          const id = JSON.stringify(options.queryKey);
+          if (options.gcTime === 0 || !seen.has(id)) {
+            fetches.push(id);
+            if (options.gcTime === 0) seen.delete(id);
+            else seen.add(id);
+            void options.queryFn?.();
+          }
+        }
+        return { isPending: true, isPlaceholderData: false, isFetching: false };
+      },
+    },
+    "@getpaseo/plugin/client": { useRpc: () => async () => ({ kind: "text", text: "x", bytes: 1, truncated: false }) },
+    "@getpaseo/plugin/client/ui": { Icon: () => null, ScrollView: () => null, useToast: () => ({}), copyText: async () => {}, Markdown: () => null },
+  });
+  messages = h.load("client/i18n.ts").messagesFor("en");
+  const { PreviewContent } = h.load("client/preview.tsx");
+  const props = {
+    colors: { surface0: "#000", surface1: "#111" },
+    workspaceId: "w",
+    hostId: "host",
+    agentId: "chat-a",
+    workspaceDirectory: "/repo",
+    fullScreen: false,
+    leftFullScreen: false,
+    ownScroll: false,
+    onFullScreen() {},
+    onLong() {},
+    onOpenOnHost() {},
+    onCopyPath() {},
+    onOpenEntry() {},
+  };
+  const child = { ref: "D1/note.txt", title: "note.txt", path: "shots/note.txt" };
+  const clip = { ref: "D2", title: "Clip", path: "clip.pdf", revision: "file-a" };
+  PreviewContent({ ...props, attachment: child });
+  PreviewContent({ ...props, attachment: child });
+  PreviewContent({ ...props, attachment: clip });
+  PreviewContent({ ...props, attachment: clip });
+  const childFetches = fetches.filter((id) => id.includes("D1/note.txt"));
+  const clipFetches = fetches.filter((id) => id.includes("file-a"));
+  assert.equal(childFetches.length, 2, "a child with no revision is not reused");
+  assert.equal(clipFetches.length, 1, "a revisioned preview stays cached");
 });

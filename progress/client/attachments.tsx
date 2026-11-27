@@ -6,7 +6,7 @@ import { type Attachment, attachmentIcon, canPreview, isFolder, isPage, opensOnH
 import { localLinkTarget } from "../shared/markdown";
 import { errorText } from "./errors";
 import { PressableRow } from "./row";
-import { openDeliverable } from "../shared/rpc";
+import { openDeliverable, resolveDeliverablePath } from "../shared/rpc";
 import { useProgressLanguage } from "./language";
 
 export { type Attachment, attachmentIcon, deliverableAttachment, questionAttachments, shortName, ticketSourceAttachment } from "../shared/attachments";
@@ -33,13 +33,24 @@ export function absolutePath(path: string, root: string): string {
   return path === "./" ? `${base}/` : `${base}/${path}`;
 }
 
+// A tab opens only for a file the server checked in the primary checkout.
+// On Paseo 0.17.4 a linked-worktree HTML file stays a verified source preview (`tab: false`).
+// A tab path would open it as a page of this workspace, and this API has no safe route for that.
+export function tabTarget(attachment: { path?: string; absolute?: string; tab?: boolean }, root: string): string | null {
+  void root;
+  if (!attachment.path || attachment.tab !== true) return null;
+  return attachment.absolute ?? null;
+}
+
 export function useAttachmentOpener({
   workspaceId,
+  agentId,
   workspaceDirectory,
   navigation,
   onPreview,
 }: {
   workspaceId: string;
+  agentId?: string;
   workspaceDirectory: string;
   navigation?: Navigation;
   onPreview?(attachment: Attachment): void;
@@ -47,9 +58,12 @@ export function useAttachmentOpener({
   const { messages: m } = useProgressLanguage();
   const toast = useToast();
   const openOnHostRpc = useRpc(openDeliverable);
+  const copyRpc = useRpc(resolveDeliverablePath);
   async function copyPath(attachment: Attachment, prefix = "") {
     try {
-      await copyText(absolutePath(attachment.path!, workspaceDirectory));
+      const path = agentId ? (await copyRpc({ workspaceId, agentId, ref: attachment.ref })).path : attachment.absolute;
+      if (!path) throw new Error("This file has no checked path.");
+      await copyText(path);
       toast.show(`${prefix}${m.copyPathDone}`, { variant: prefix ? "warning" : "success" });
     } catch {
       toast.error(m.copyPathFailure);
@@ -57,7 +71,7 @@ export function useAttachmentOpener({
   }
   async function openOnHost(attachment: Attachment) {
     try {
-      await openOnHostRpc({ workspaceId, workspaceDirectory, ref: attachment.ref });
+      await openOnHostRpc({ workspaceId, agentId: agentId ?? "", ref: attachment.ref });
       toast.show(m.opened(attachment.title), { variant: "success" });
     } catch (error) {
       await copyPath(attachment, `${errorText(error, m.openFailure)}. `);
@@ -73,8 +87,9 @@ export function useAttachmentOpener({
       }
       return;
     }
-    // A page's row is a link to it, which already opened it in a tab.
-    if (isPage(attachment)) return;
+    // A page in the primary checkout is a link, which already opened it in a tab.
+    // A page anywhere else is previewed as source.
+    if (isPage(attachment) && attachment.tab !== false) return;
     if (onPreview && isPreviewable(attachment)) {
       onPreview(attachment);
       return;
@@ -129,7 +144,7 @@ export function followPageLink(link: RefObject<View | null>): boolean {
 }
 
 export function pageLinkRef(attachment: Attachment): RefObject<View | null> | null {
-  return isPage(attachment) ? createRef<View>() : null;
+  return isPage(attachment) && attachment.tab === true ? createRef<View>() : null;
 }
 
 // A question's attachments as pressable rows.
@@ -191,7 +206,7 @@ export function AttachmentList({
             ) : (
               <View style={{ flex: 1 }} />
             )}
-            {link ? <PageLink link={link} path={absolutePath(attachment.path!, root)} /> : null}
+            {link ? <PageLink link={link} path={tabTarget(attachment, root) ?? ""} /> : null}
           </PressableRow>
         );
       })}

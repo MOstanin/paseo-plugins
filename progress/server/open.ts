@@ -18,6 +18,7 @@ import {
 import { prepareMarkdown, previewText } from "../shared/markdown.ts";
 import { readProgress } from "./progress-file.ts";
 import { findRoot, outside } from "./paths.ts";
+import { AttachmentUnavailable, chatPrimary, fileIdentity, findChatStore, resolveRecordedFile } from "./scope.ts";
 import { findStore } from "./store.ts";
 import { openToRead, runProgram } from "./system.ts";
 
@@ -186,21 +187,119 @@ export async function readDeliverablePiece(directory: string, id: string, offset
   }
 }
 
-export async function handlePreviewDeliverable(input: { workspaceId: string; workspaceDirectory: string; ref: string }, _context: PluginHandlerContext) {
-  return previewDeliverable(input.workspaceDirectory, input.ref);
+async function resolveChatAttachment(agentId: string, primary: string, ref: string) {
+  const { base, inner } = splitRef(ref);
+  const { dashboard } = await readProgress(findChatStore(agentId).directory);
+  const attachment = findAttachment(dashboard, base);
+  const folder = attachment?.path;
+  if (!folder) throw new Error(`No local ${base.startsWith("Q") ? "attachment" : "deliverable"} ${base} in this chat.`);
+  try {
+    return await resolveRecordedFile(primary, folder, attachment?.origin, attachment?.originId, inner);
+  } catch (error) {
+    if (error instanceof AttachmentUnavailable) throw new Error(error.message);
+    throw error;
+  }
+}
+
+export async function handlePreviewDeliverable(
+  input: { workspaceId: string; agentId: string; ref: string },
+  context: PluginHandlerContext,
+): Promise<
+  | { kind: "image"; dataUri: string; bytes: number }
+  | { kind: "video"; mimeType: string; bytes: number; identity: string }
+  | { kind: "pdf"; bytes: number; identity: string }
+  | { kind: "text"; text: string; bytes: number; truncated: boolean }
+  | { kind: "markdown"; markdown: string; bytes: number; truncated: boolean }
+  | { kind: "folder"; entries: FolderEntry[]; truncated: boolean }
+  | { kind: "outside" }
+> {
+  const primary = await chatPrimary(input.agentId, context.paseo);
+  let resolved;
+  try {
+    resolved = await resolveChatAttachment(input.agentId, primary, input.ref);
+  } catch (error) {
+    if (error instanceof Error && /outside|no longer|not in a checkout/.test(error.message)) return { kind: "outside" };
+    throw error;
+  }
+  const { path, realTarget, identity } = resolved;
+  const stats = await stat(realTarget);
+  if (stats.isDirectory()) return { kind: "folder", ...(await listFolder(realTarget)) };
+  const kind = previewKind(realTarget);
+  // Linked-worktree HTML is verified source text on Paseo 0.17.4. A primary HTML file opens in a tab and is not previewed here.
+  if (kind === "html") {
+    const file = await openToRead(realTarget);
+    try {
+      const { buffer, bytesRead } = await file.read({ buffer: Buffer.alloc(Math.min(stats.size, MAX_PREVIEW_TEXT_BYTES)), position: 0 });
+      const truncated = stats.size > MAX_PREVIEW_TEXT_BYTES;
+      return { kind: "text", text: previewText(buffer.subarray(0, bytesRead), truncated), bytes: stats.size, truncated };
+    } finally {
+      await file.close();
+    }
+  }
+  if (!kind) throw new Error(`${path} isn't an image, video, PDF or text file, so it can't be previewed.`);
+  const { size } = stats;
+  if (isPieced(kind)) {
+    if (size > PIECED_LIMIT_BYTES[kind]) throw new Error(tooLarge(path, size));
+    return kind === "video" ? { kind, mimeType: videoMimeType(realTarget)!, bytes: size, identity } : { kind, bytes: size, identity };
+  }
+  if (kind === "text") {
+    const file = await openToRead(realTarget);
+    try {
+      const { buffer, bytesRead } = await file.read({ buffer: Buffer.alloc(Math.min(size, MAX_PREVIEW_TEXT_BYTES)), position: 0 });
+      const bytes = buffer.subarray(0, bytesRead);
+      const truncated = size > MAX_PREVIEW_TEXT_BYTES;
+      if (textFormat(realTarget) === "plain") return { kind, text: previewText(bytes, truncated), bytes: size, truncated };
+      const where = { root: resolved.origin, folder: dirname(realTarget), path: nodePath };
+      return { kind: "markdown", markdown: prepareMarkdown(bytes, truncated, where), bytes: size, truncated };
+    } finally {
+      await file.close();
+    }
+  }
+  if (size > MAX_PREVIEW_BYTES) throw new Error(tooLarge(path, size));
+  const data = await readFile(realTarget);
+  return { kind, dataUri: `data:${imageMimeType(realTarget)};base64,${data.toString("base64")}`, bytes: size };
 }
 
 export async function handleReadDeliverablePiece(
-  input: { workspaceId: string; workspaceDirectory: string; ref: string; offset: number },
-  _context: PluginHandlerContext,
+  input: { workspaceId: string; agentId: string; ref: string; offset: number; identity?: string },
+  context: PluginHandlerContext,
 ) {
-  return readDeliverablePiece(input.workspaceDirectory, input.ref, input.offset);
+  const primary = await chatPrimary(input.agentId, context.paseo);
+  const resolved = await resolveChatAttachment(input.agentId, primary, input.ref);
+  if (!input.identity || input.identity !== resolved.identity) throw new Error("This file changed. Preview it again.");
+  const { path, realTarget, identity } = resolved;
+  const kind = previewKind(realTarget);
+  if (!isPieced(kind)) throw new Error(`${path} isn't a video or PDF.`);
+  const file = await openToRead(realTarget);
+  try {
+    const info = await file.stat();
+    // The open handle, not the size from the earlier stat. A same-size rewrite still misses.
+    if (fileIdentity(info, realTarget) !== identity) throw new Error("This file changed. Preview it again.");
+    if (info.size > PIECED_LIMIT_BYTES[kind]) throw new Error(tooLarge(path, info.size));
+    const length = Math.max(0, Math.min(PIECE_BYTES, info.size - input.offset));
+    if (!length) return { data: "", bytes: info.size, identity };
+    const { buffer, bytesRead } = await file.read({ buffer: Buffer.alloc(length), position: input.offset });
+    return { data: buffer.subarray(0, bytesRead).toString("base64"), bytes: info.size, identity };
+  } finally {
+    await file.close();
+  }
 }
 
-export async function handleOpenDeliverable(input: { workspaceId: string; workspaceDirectory: string; ref: string }, _context: PluginHandlerContext) {
-  return openDeliverable(input.workspaceDirectory, input.ref, hostOpener(process.platform, process.env));
+export async function handleOpenDeliverable(input: { workspaceId: string; agentId: string; ref: string }, context: PluginHandlerContext) {
+  const primary = await chatPrimary(input.agentId, context.paseo);
+  const { path, realTarget } = await resolveChatAttachment(input.agentId, primary, input.ref);
+  if (!(await stat(realTarget)).isFile() || !opensOnHost(realTarget))
+    throw new Error(`Progress opens only images, video, audio, PDFs and text files, not ${path}`);
+  await hostOpener(process.platform, process.env)(realTarget);
+  return { opened: realTarget };
 }
 
-export async function handleCanOpenOnHost(_input: { workspaceId: string; workspaceDirectory: string }, _context: PluginHandlerContext) {
+export async function handleResolveDeliverablePath(input: { workspaceId: string; agentId: string; ref: string }, context: PluginHandlerContext) {
+  const primary = await chatPrimary(input.agentId, context.paseo);
+  const { realTarget } = await resolveChatAttachment(input.agentId, primary, input.ref);
+  return { path: realTarget };
+}
+
+export async function handleCanOpenOnHost(_input: { workspaceId: string; agentId: string }, _context: PluginHandlerContext) {
   return { canOpen: canOpenFiles(process.platform, process.env) };
 }

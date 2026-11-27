@@ -2,14 +2,15 @@
 // dashboard the panel would get.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { runCli } from "./cli.ts";
+import { findChatStore } from "./scope.ts";
 import { handleGetAttention, handleGetDashboard, handleListFolders, handleMarkPanelOpened, handleSetHistoryFolder } from "./dashboard.ts";
 import { markPanelOpened, readProgress } from "./progress-file.ts";
 import { formatMinutes, formatTimeOfDay, formatWorkDone } from "../shared/format.ts";
@@ -26,6 +27,7 @@ import {
   openDeliverable,
   PIECE_BYTES,
   PIECED_LIMIT_BYTES,
+  handlePreviewDeliverable,
   previewDeliverable,
   readDeliverablePiece,
 } from "./open.ts";
@@ -68,7 +70,7 @@ const minutes = (count: number) => new Date(T0 + count * 60_000);
 
 async function worktree(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "progress-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => Promise.all([directory, findChatStore("panel-chat").directory].map((path) => rm(path, { recursive: true, force: true }))));
   await git(directory, "init", "-q");
   const store = outsideDirectory(directory);
   let clock = 0;
@@ -87,7 +89,13 @@ async function worktree(t: TestContext) {
     // Run as the Paseo agent with this id.
     async runAs(agentId: string | undefined, ...argv: string[]) {
       output.length = 0;
-      const code = await runCli(argv, { cwd: directory, now: () => minutes(clock), out: (line) => output.push(line), agentId });
+      const code = await runCli(argv, { cwd: directory, now: () => minutes(clock), out: (line) => output.push(line), agentId, worktree: true });
+      return { code, text: output.join("\n") };
+    },
+    // The panel's chat, not the older per-checkout file.
+    async chat(...argv: string[]) {
+      output.length = 0;
+      const code = await runCli(argv, { cwd: directory, now: () => minutes(clock), out: (line) => output.push(line), agentId: "panel-chat" });
       return { code, text: output.join("\n") };
     },
     // Read at the current clock, or at a given minute.
@@ -411,7 +419,7 @@ test("commands find the worktree root from a subdirectory", async (t) => {
   const w = await worktree(t);
   const nested = join(w.directory, "packages", "app");
   await mkdir(nested, { recursive: true });
-  assert.equal(await runCli(["start", "From below"], { cwd: nested, out: () => {} }), 0);
+  assert.equal(await runCli(["start", "From below"], { cwd: nested, out: () => {}, worktree: true }), 0);
   assert.equal((await w.dashboard()).dashboard.run?.title, "From below");
 });
 
@@ -430,7 +438,7 @@ test("a subagent in its own checkout records on its agent's dashboard", async (t
   const main = await worktree(t);
   const output: string[] = [];
   const runIn = (cwd: string, agentCwd: string | undefined, ...argv: string[]) =>
-    runCli(argv, { cwd, agentCwd, now: () => minutes(0), out: (line) => output.push(line) });
+    runCli(argv, { cwd, agentCwd, now: () => minutes(0), out: (line) => output.push(line), worktree: true });
   const inWorkspace = await checkout(w.directory, ".claude", "worktrees", "agent-1");
   const inMainCheckout = await checkout(main.directory, ".claude", "worktrees", "agent-2");
   const vendored = await checkout(w.directory, "vendor", "library");
@@ -444,7 +452,7 @@ test("a subagent in its own checkout records on its agent's dashboard", async (t
   assert.equal(dashboard.tickets[0].stage, "Build");
   assert.equal(
     dashboard.deliverables[0].path,
-    join(".claude", "worktrees", "agent-1", "shots", "after.png"),
+    ".claude/worktrees/agent-1/shots/after.png",
     "a path from the checkout opens from the workspace",
   );
   assert.equal(dashboard.ticker?.text, "Reviewing");
@@ -483,12 +491,12 @@ test("a workspace below the worktree root reads the root's progress and attachme
   await mkdir(join(w.directory, "reports"), { recursive: true });
   await mkdir(workspace, { recursive: true });
   await writeFile(join(w.directory, "reports", "review.md"), "# A");
-  const run = (...argv: string[]) => runCli(argv, { cwd: workspace, now: () => minutes(0), out: () => {} });
+  const run = (...argv: string[]) => runCli(argv, { cwd: workspace, now: () => minutes(0), out: () => {}, agentId: "panel-chat" });
   assert.equal(await run("start", "From the app"), 0);
   assert.equal(await run("deliverable", "add", "Review", "../../reports/review.md"), 0);
   assert.equal(await run("question", "ask", "Pick", "Which?", "--option", "A=One", "--option", "B=Two", "--recommend", "A"), 0);
   const context = { paseo: {} as PluginHandlerContext["paseo"] };
-  const input = { workspaceId: "ws-1", workspaceDirectory: workspace };
+  const input = { workspaceId: "ws-1", agentId: "panel-chat" };
 
   const result = await handleGetDashboard(input, context);
   assert.ok("dashboard" in result);
@@ -497,31 +505,31 @@ test("a workspace below the worktree root reads the root's progress and attachme
   assert.equal((await handleGetAttention(input, context)).questions, 1);
   await handleMarkPanelOpened(input, context);
   assert.equal((await handleGetAttention(input, context)).panelOpened, true);
-  assert.deepEqual(await previewDeliverable(workspace, "D1"), { kind: "markdown", markdown: "# A", bytes: 3, truncated: false });
+  assert.deepEqual(await handlePreviewDeliverable({ ...input, ref: "D1" }, context), { kind: "markdown", markdown: "# A", bytes: 3, truncated: false });
 });
 
 test("the handler reads the requested workspace directory without calling Paseo", async (t) => {
   const w = await worktree(t);
-  await w.run("start", "Run");
+  await w.chat("start", "Run");
   const paseo = new Proxy({} as PluginHandlerContext["paseo"], {
     get() {
       throw new Error("must not call paseo");
     },
   });
-  const result = await handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: w.directory }, { paseo });
+  const result = await handleGetDashboard({ workspaceId: "ws-1", agentId: "panel-chat" }, { paseo });
   assert.ok("dashboard" in result);
   assert.equal(result.dashboard.run?.title, "Run");
 });
 
 test("a poll with the current version gets a short unchanged reply until the file changes", async (t) => {
   const w = await worktree(t);
-  await w.run("start", "Run");
+  await w.chat("start", "Run");
   const context = { paseo: {} as PluginHandlerContext["paseo"] };
-  const input = { workspaceId: "ws-1", workspaceDirectory: w.directory };
+  const input = { workspaceId: "ws-1", agentId: "panel-chat" };
   const first = await handleGetDashboard(input, context);
   assert.ok("dashboard" in first);
   assert.deepEqual(await handleGetDashboard({ ...input, since: first.version }, context), { unchanged: true, version: first.version });
-  await w.run("ticket", "add", "Ticket 01: Next", "--estimate", "10");
+  await w.chat("ticket", "add", "Ticket 01: Next", "--estimate", "10");
   const second = await handleGetDashboard({ ...input, since: first.version }, context);
   assert.ok("dashboard" in second, "a change to the file sends the new dashboard");
   assert.equal(second.dashboard.tickets.length, 1);
@@ -531,27 +539,27 @@ test("a poll with the current version gets a short unchanged reply until the fil
 test("the pill check returns only counts and run state", async (t) => {
   const w = await worktree(t);
   const context = { paseo: {} as PluginHandlerContext["paseo"] };
-  const input = { workspaceId: "ws-1", workspaceDirectory: w.directory };
+  const input = { workspaceId: "ws-1", agentId: "panel-chat" };
   assert.deepEqual(await handleGetAttention(input, context), { configured: false, questions: 0, stuck: 0, run: "closed", panelOpened: false });
-  await w.run("start", "Run");
-  await w.run("question", "ask", "Spacing", "Tighter?", "--option", "A=Yes | tighter", "--option", "B=No | as is", "--recommend", "A");
+  await w.chat("start", "Run");
+  await w.chat("question", "ask", "Spacing", "Tighter?", "--option", "A=Yes | tighter", "--option", "B=No | as is", "--recommend", "A");
   assert.deepEqual(
     await handleGetAttention(input, context),
     { configured: true, questions: 1, stuck: 0, run: "ticketsLeft", panelOpened: false },
     "no tickets yet",
   );
-  await w.run("ticket", "add", "Ticket 01", "--estimate", "10");
-  await w.run("ticket", "add", "Ticket 02", "--estimate", "10");
-  await w.run("ticket", "update", "T01", "--status", "done");
+  await w.chat("ticket", "add", "Ticket 01", "--estimate", "10");
+  await w.chat("ticket", "add", "Ticket 02", "--estimate", "10");
+  await w.chat("ticket", "update", "T01", "--status", "done");
   assert.equal((await handleGetAttention(input, context)).run, "ticketsLeft", "a ticket still to do");
-  await w.run("ticket", "update", "T02", "--status", "skipped");
+  await w.chat("ticket", "update", "T02", "--status", "skipped");
   assert.deepEqual(
     await handleGetAttention(input, context),
     { configured: true, questions: 1, stuck: 0, run: "ticketsSettled", panelOpened: false },
     "every ticket done or skipped, finish not called",
   );
-  await w.run("question", "answer", "Q1", "A");
-  await w.run("finish", "Done");
+  await w.chat("question", "answer", "Q1", "A");
+  await w.chat("finish", "Done");
   assert.equal((await handleGetAttention(input, context)).run, "closed", "finished");
 });
 
@@ -614,12 +622,12 @@ test("rewriting or deleting the file invalidates the reduced dashboard", async (
 
 test("opening the panel changes the response version without rebuilding the dashboard", async (t) => {
   const w = await worktree(t);
-  await w.run("start", "Run");
+  await w.chat("start", "Run");
   const context = { paseo: {} as PluginHandlerContext["paseo"] };
-  const input = { workspaceId: "ws-1", workspaceDirectory: w.directory };
+  const input = { workspaceId: "ws-1", agentId: "panel-chat" };
   const first = await handleGetDashboard(input, context);
   assert.ok("dashboard" in first);
-  await markPanelOpened(w.store);
+  await markPanelOpened(findChatStore("panel-chat").directory);
   const opened = await handleGetDashboard({ ...input, since: first.version }, context);
   assert.ok("dashboard" in opened);
   assert.strictEqual(opened.dashboard, first.dashboard);
@@ -632,7 +640,7 @@ test("the command runs as a script and stamps the real time", async (t) => {
   const w = await worktree(t);
   const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
   const before = Date.now();
-  const { stdout } = await promisify(execFile)(process.execPath, [cli, "start", "Real clock"], { cwd: w.directory });
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "--worktree", "start", "Real clock"], { cwd: w.directory });
   assert.equal(stdout.trim(), `Started run: Real clock\n${WORK_AROUND_LINE}`);
   const updatedAt = Date.parse((await w.dashboard()).dashboard.updatedAt ?? "");
   assert.ok(updatedAt >= before - 1000 && updatedAt <= Date.now() + 1000);
@@ -643,16 +651,14 @@ test("each event records the Paseo agent that wrote it, from PASEO_AGENT_ID", as
   const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
   const run = (env: NodeJS.ProcessEnv, ...argv: string[]) => promisify(execFile)(process.execPath, [cli, ...argv], { cwd: w.directory, env });
   const { PASEO_AGENT_ID: _, ...outside } = process.env;
+  t.after(() => rm(findChatStore("agent-a").directory, { recursive: true, force: true }));
   await run({ ...process.env, PASEO_AGENT_ID: "agent-a" }, "start", "Run");
-  await run(outside, "ticker", "set", "From a terminal");
-  const lines = (await readFile(join(w.store, "progress.jsonl"), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.deepEqual(
-    lines.map((line) => line.by),
-    ["agent-a", undefined],
-  );
+  const chatFile = join(findChatStore("agent-a").directory, "progress.jsonl");
+  assert.equal(JSON.parse((await readFile(chatFile, "utf8")).trim()).by, "agent-a");
+  await assert.rejects(run(outside, "ticker", "set", "From a terminal"));
+  assert.equal((await readFile(chatFile, "utf8")).trim().split("\n").length, 1, "a command without a chat does not write this one");
+  await run({ ...process.env, PASEO_AGENT_ID: "agent-a" }, "--worktree", "ticker", "set", "Legacy");
+  assert.equal(JSON.parse((await readFile(join(w.store, "progress.jsonl"), "utf8")).trim()).by, "agent-a");
 });
 
 test("an agent hears about tickets another session added, once, on its next command", async (t) => {
@@ -1384,6 +1390,7 @@ test("deliverables are listed newest first with root-relative paths, their ticke
     cwd: nested,
     now: () => minutes(1),
     out: () => {},
+    worktree: true,
   });
   assert.equal(fromBelow, 0);
   await w.run("deliverable", "add", "Preview", "https://example.com/preview");
@@ -1392,7 +1399,7 @@ test("deliverables are listed newest first with root-relative paths, their ticke
   assert.deepEqual(
     dashboard.deliverables.map(({ id, path, url, kind, ticketLabel }) => ({ id, path, url, kind, ticketLabel })),
     [
-      { id: "D4", path: "/tmp/elsewhere.png", url: undefined, kind: "screenshot", ticketLabel: undefined },
+      { id: "D4", path: resolve(w.directory, "/tmp/elsewhere.png"), url: undefined, kind: "screenshot", ticketLabel: undefined },
       { id: "D3", path: undefined, url: "https://example.com/preview", kind: "link", ticketLabel: undefined },
       { id: "D2", path: "packages/app/report.html", url: undefined, kind: "report", ticketLabel: undefined },
       { id: "D1", path: ".scratch/shots/", url: undefined, kind: "folder", ticketLabel: "Ticket 03" },
@@ -1488,10 +1495,10 @@ test("concurrent writers never share an id or produce a broken line", async (t) 
   await w.run("start", "Busy");
   const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
   const spawned = Array.from({ length: 6 }, (_, index) =>
-    promisify(execFile)(process.execPath, [cli, "ticket", "add", `Spawned ${index}`, "--estimate", "5"], { cwd: w.directory }),
+    promisify(execFile)(process.execPath, [cli, "--worktree", "ticket", "add", `Spawned ${index}`, "--estimate", "5"], { cwd: w.directory }),
   );
   const inProcess = Array.from({ length: 14 }, (_, index) =>
-    runCli(["ticket", "add", `Local ${index}`, "--estimate", "5"], { cwd: w.directory, out: () => {} }),
+    runCli(["ticket", "add", `Local ${index}`, "--estimate", "5"], { cwd: w.directory, out: () => {}, worktree: true }),
   );
   await Promise.all([...spawned, ...inProcess]);
   const { dashboard } = await w.dashboard();
@@ -1544,7 +1551,7 @@ test("show prints the dashboard as text for the agent", async (t) => {
 
 async function runShow(w: Awaited<ReturnType<typeof worktree>>, minute: number) {
   const output: string[] = [];
-  const code = await runCli(["show"], { cwd: w.directory, now: () => minutes(minute), out: (line) => output.push(line) });
+  const code = await runCli(["show"], { cwd: w.directory, now: () => minutes(minute), out: (line) => output.push(line), worktree: true });
   return { code, text: output.join("\n") };
 }
 
@@ -1556,19 +1563,27 @@ test("the launcher runs the command from the plugin folder Paseo reports", async
   await runCli(["install-launcher", target], { cwd: w.directory, out: (line) => output.push(line) });
   assert.match(output[0], /already current/);
   const pluginDir = fileURLToPath(new URL("..", import.meta.url));
-  const { stdout } = await promisify(execFile)(target, ["start", "Via launcher"], {
+  const { stdout } = await runLauncherScript(target, ["--worktree", "start", "Via launcher"], {
     cwd: w.directory,
     env: { ...process.env, PASEO_PROGRESS_PLUGIN_DIR: pluginDir },
   });
   assert.equal(stdout.trim(), `Started run: Via launcher\n${WORK_AROUND_LINE}`);
   await assert.rejects(
-    promisify(execFile)(target, ["show"], { cwd: w.directory, env: { ...process.env, PASEO_PROGRESS_PLUGIN_DIR: join(w.directory, "nowhere") } }),
+    runLauncherScript(target, ["show"], { cwd: w.directory, env: { ...process.env, PASEO_PROGRESS_PLUGIN_DIR: join(w.directory, "nowhere") } }),
     /not installed in Paseo/,
   );
 });
 
 // A Paseo command that reports the plugin at `pluginDirectory`.
-const standInPaseo = (pluginDirectory: string) => `#!/bin/sh\necho '${JSON.stringify([{ id: "progress", path: pluginDirectory }])}'\n`;
+const standInPaseo = (pluginDirectory: string) =>
+  process.platform === "win32"
+    ? `@echo ${JSON.stringify([{ id: "progress", path: pluginDirectory }])}\r\n`
+    : `#!/bin/sh\necho '${JSON.stringify([{ id: "progress", path: pluginDirectory }])}'\n`;
+
+// The generated module, run by Node. The .cmd shell check is `npm run check:windows`.
+function runLauncherScript(target: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+  return promisify(execFile)(process.execPath, [target, ...args], options);
+}
 
 test("the launcher asks Paseo from Node's folder, so a command name never resolves in the agent's folder", async (t) => {
   const w = await worktree(t);
@@ -1582,12 +1597,13 @@ test("the launcher asks Paseo from Node's folder, so a command name never resolv
     await writeFile(join(directory, "server", "cli.ts"), `console.log(${JSON.stringify(name)});\n`);
     return directory;
   };
-  await writeFile(join(w.directory, "planted-paseo"), standInPaseo(await plugin("planted")), { mode: 0o755 });
-  const real = join(work, "paseo");
+  const plantedName = process.platform === "win32" ? "planted-paseo.cmd" : "planted-paseo";
+  await writeFile(join(w.directory, plantedName), standInPaseo(await plugin("planted")), { mode: 0o755 });
+  const real = join(work, process.platform === "win32" ? "paseo.cmd" : "paseo");
   await writeFile(real, standInPaseo(await plugin("reported")), { mode: 0o755 });
-  const env: NodeJS.ProcessEnv = { ...process.env, PASEO_BIN: "./planted-paseo", PASEO_CLI: real };
+  const env: NodeJS.ProcessEnv = { ...process.env, PASEO_BIN: `./${plantedName}`, PASEO_CLI: real };
   delete env.PASEO_PROGRESS_PLUGIN_DIR;
-  const { stdout } = await promisify(execFile)(target, ["show"], { cwd: w.directory, env });
+  const { stdout } = await runLauncherScript(target, ["show"], { cwd: w.directory, env });
   assert.equal(stdout.trim(), "reported");
 });
 
@@ -1596,10 +1612,11 @@ test("the launcher is installed only on request, updated when stale, and never r
   t.after(() => rm(home, { recursive: true, force: true }));
   const path = defaultLauncherPath(home);
   assert.equal(path, join(home, ".local", "bin", "paseo-progress"));
-  const bin = join(home, ".local", "bin");
-  assert.deepEqual(await launcherStatus(path, `/usr/bin:${bin}/`), { path, state: "missing", onPath: true });
+  const bin = dirname(path);
+  const elsewhere = dirname(bin);
+  assert.deepEqual(await launcherStatus(path, `${elsewhere}${delimiter}${bin}${delimiter}`), { path, state: "missing", onPath: true });
   assert.equal(await installLauncher(path), true);
-  assert.deepEqual(await launcherStatus(path, "/usr/bin"), { path, state: "current", onPath: false });
+  assert.deepEqual(await launcherStatus(path, elsewhere), { path, state: "current", onPath: false });
   assert.equal(await installLauncher(path), false, "a current launcher is left as is");
   await writeFile(path, `#!/usr/bin/env node\n// Written by the progress Paseo plugin. old\n`);
   assert.equal((await launcherStatus(path)).state, "outdated");
@@ -1793,11 +1810,19 @@ test("a file inside a folder deliverable can't step out of the folder or the wor
   await symlink(join(away, "x.md"), join(w.directory, "shots", "link.md"));
   await w.run("deliverable", "add", "Screenshots", "shots/");
   await assert.rejects(previewDeliverable(w.directory, "D1/../secret.md"), /secret\.md is outside shots\//);
-  await assert.rejects(
-    previewDeliverable(w.directory, `D1/${join(w.directory, "secret.md")}`),
-    /^Error: shots\/.+\/secret\.md no longer exists/,
-    "an absolute path is read inside the folder",
-  );
+  if (process.platform === "win32") {
+    await assert.rejects(
+      previewDeliverable(w.directory, `D1/${join(w.directory, "secret.md")}`),
+      /outside shots\//,
+      "a drive path is not read as a file inside the folder",
+    );
+  } else {
+    await assert.rejects(
+      previewDeliverable(w.directory, `D1/${join(w.directory, "secret.md")}`),
+      /^Error: shots\/.+\/secret\.md no longer exists/,
+      "an absolute path is read inside the folder",
+    );
+  }
   assert.deepEqual(await previewDeliverable(w.directory, "D1/link.md"), { kind: "outside" }, "a link out of the worktree isn't followed");
   await assert.rejects(
     openDeliverable(w.directory, "D9/a.md", async () => {}),
@@ -1864,8 +1889,11 @@ test("a Markdown deliverable previews with its links pointed at its own folder, 
   await writeFile(join(w.directory, "docs", "intro.mdx"), "import X from './x'\n\n[a](b.md)\n");
   await w.run("deliverable", "add", "Report", "docs/report/README.md");
   await w.run("deliverable", "add", "Intro", "docs/intro.mdx");
-  const folder = join(w.directory, "docs", "report");
-  const expected = report.replace("shots/home page.png", `${folder}/shots/home%20page.png`).replace("../spec.md#L4", `${join(w.directory, "docs")}/spec.md#L4`);
+  const slash = (path: string) => path.replaceAll("\\", "/");
+  const folder = slash(join(w.directory, "docs", "report"));
+  const expected = report
+    .replace("shots/home page.png", `${folder}/shots/home%20page.png`)
+    .replace("../spec.md#L4", `${slash(join(w.directory, "docs"))}/spec.md#L4`);
   for (const directory of [w.directory, workspace]) {
     assert.deepEqual(
       await previewDeliverable(directory, "D1"),
@@ -2076,7 +2104,7 @@ test("the skill is linked for every agent only on request, follows the copy Pase
   t.after(() => rm(home, { recursive: true, force: true }));
   const paths = defaultSkillPaths(home);
   assert.deepEqual(
-    paths.map((path) => path.slice(home.length)),
+    paths.map((path) => path.slice(home.length).replaceAll("\\", "/")),
     ["/.agents/skills/paseo-progress", "/.claude/skills/paseo-progress", "/.codex/skills/paseo-progress"],
   );
   const plugin = join(home, "plugin");
@@ -2138,18 +2166,37 @@ test("Settings shows the skill as agents read it, without its frontmatter", asyn
 });
 
 // A fresh repo, and the command run in any worktree of it.
+let repoChats = 0;
+
+function hostFor(cwd: string): PluginHandlerContext {
+  return {
+    paseo: {
+      agents: {
+        ref: () => ({ cwd, refresh: async () => ({}) }),
+      },
+    },
+  } as unknown as PluginHandlerContext;
+}
+
 async function newRepo(t: TestContext) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "progress-repo-")));
   const linked = `${directory}-linked`;
-  t.after(() => Promise.all([directory, linked].map((path) => rm(path, { recursive: true, force: true }))));
+  const agentId = `repo-chat-${++repoChats}`;
+  t.after(() => Promise.all([directory, linked, findChatStore(agentId).directory].map((path) => rm(path, { recursive: true, force: true }))));
   await git(directory, "init", "-q");
   const output: string[] = [];
   return {
     directory,
     linked,
+    agentId,
     async run(cwd: string, ...argv: string[]) {
       output.length = 0;
-      const code = await runCli(argv, { cwd, now: () => minutes(0), out: (line) => output.push(line) });
+      const code = await runCli(argv, { cwd, now: () => minutes(0), out: (line) => output.push(line), worktree: true });
+      return { code, text: output.join("\n") };
+    },
+    async chat(cwd: string, ...argv: string[]) {
+      output.length = 0;
+      const code = await runCli(argv, { cwd, now: () => minutes(0), out: (line) => output.push(line), agentId });
       return { code, text: output.join("\n") };
     },
     // What `git status` lists, one path per line.
@@ -2182,13 +2229,13 @@ async function oldScratch(tree: string, extra: Record<string, string> = {}) {
 
 test("progress lives outside the repo: no setup, nothing for git to see", async (t) => {
   const repo = await newRepo(t);
-  assert.equal((await repo.run(repo.directory, "start", "Run")).code, 0);
+  assert.equal((await repo.chat(repo.directory, "start", "Run")).code, 0);
   assert.deepEqual(await repo.visible(), []);
   assert.equal(await readdir(repo.directory).then((names) => names.includes(".scratch")), false);
-  const result = await handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: repo.directory }, context);
+  const result = await handleGetDashboard({ workspaceId: "ws-1", agentId: repo.agentId }, context);
   assert.ok("dashboard" in result);
   assert.equal(result.dashboard.run?.title, "Run");
-  assert.match(result.file, /^~\/\.local\/state\/paseo-progress\/progress-repo-[^/]+-[0-9a-f]{8}\/progress\.jsonl$/);
+  assert.match(result.file.replaceAll("\\", "/"), new RegExp(`/chats/${repo.agentId}/progress\\.jsonl$`));
   assert.equal(result.savedTo, null);
   assert.equal(result.inRepo, true);
 });
@@ -2196,10 +2243,10 @@ test("progress lives outside the repo: no setup, nothing for git to see", async 
 test("outside git it works the same", async (t) => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "progress-nogit-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  assert.equal(await runCli(["start", "Run"], { cwd: directory, now: () => minutes(0), out: () => {} }), 0);
+  assert.equal(await runCli(["--worktree", "start", "Run"], { cwd: directory, now: () => minutes(0), out: () => {} }), 0);
   assert.equal((await findStore(directory)).directory, outsideDirectory(directory));
   assert.deepEqual(await readdir(directory), []);
-  const result = await handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: directory }, context);
+  const result = await handleGetDashboard({ workspaceId: "ws-1", agentId: "unused-chat" }, hostFor(directory));
   assert.ok("dashboard" in result);
   assert.equal(result.inRepo, false, "no repo to save history in, so the panel doesn't offer it");
 });
@@ -2219,15 +2266,15 @@ test("a repo's .scratch, committed or not, is left alone and never read", async 
       }
       const before = await snapshot(join(repo.directory, ".scratch"));
 
-      assert.equal((await repo.run(repo.directory, "start", "Mine")).code, 0);
-      assert.equal((await repo.run(repo.directory, "activity", "add", "My step")).code, 0);
-      await handleMarkPanelOpened({ workspaceId: "ws-1", workspaceDirectory: repo.directory }, context);
-      const result = await handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: repo.directory }, context);
+      assert.equal((await repo.chat(repo.directory, "start", "Mine")).code, 0);
+      assert.equal((await repo.chat(repo.directory, "activity", "add", "My step")).code, 0);
+      await handleMarkPanelOpened({ workspaceId: "ws-1", agentId: repo.agentId }, context);
+      const result = await handleGetDashboard({ workspaceId: "ws-1", agentId: repo.agentId }, context);
       assert.ok("dashboard" in result);
-      assert.match(result.file, /^~\/\.local\/state\/paseo-progress\//, "from the store outside the repo");
+      assert.match(result.file.replaceAll("\\", "/"), /^~\/\.local\/state\/paseo-progress\//, "from the store outside the repo");
       assert.deepEqual([result.dashboard.run?.title, result.panelOpened], ["Mine", true]);
       assert.deepEqual(result.dashboard.deliverables, [], "nothing the .scratch file lists shows");
-      assert.doesNotMatch(await readFile(join(outsideDirectory(repo.directory), "progress.jsonl"), "utf8"), /Planted/, "and none of it is copied out");
+      assert.doesNotMatch(await readFile(join(findChatStore(repo.agentId).directory, "progress.jsonl"), "utf8"), /Planted/, "and none of it is copied out");
       assert.deepEqual(await snapshot(join(repo.directory, ".scratch")), before, "every file in .scratch is as it was");
     });
 });
@@ -2297,20 +2344,20 @@ test("a repo's .scratch can't lead Progress to write, truncate or delete anythin
           await git(repo.directory, "add", "-A");
           await git(repo.directory, "commit", "-qm", "a cloned repo with links");
         }
-        await handleMarkPanelOpened({ workspaceId: "ws-1", workspaceDirectory: repo.directory }, context);
-        assert.equal((await repo.run(repo.directory, "start", "hello")).code, 0, "commands still work");
-        const result = await handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: repo.directory }, context);
+        await handleMarkPanelOpened({ workspaceId: "ws-1", agentId: repo.agentId }, context);
+        assert.equal((await repo.chat(repo.directory, "start", "hello")).code, 0, "commands still work");
+        const result = await handleGetDashboard({ workspaceId: "ws-1", agentId: repo.agentId }, context);
         assert.ok("dashboard" in result);
         assert.deepEqual(await snapshot(outsideDir), before, "nothing outside the repo changed");
         assert.deepEqual([result.dashboard.run?.title, result.panelOpened], ["hello", true], "the panel still works");
-        assert.match(result.file, /^~\/\.local\/state\/paseo-progress\//, "from the store outside the repo");
+        assert.match(result.file.replaceAll("\\", "/"), /^~\/\.local\/state\/paseo-progress\//, "from the store outside the repo");
       });
 });
 
 test("saving run history is opt-in: one file per run in the chosen folder, in every worktree", async (t) => {
   const repo = await newRepo(t);
   await repo.addWorktree();
-  const set = (folder: string | null, tree = repo.directory) => handleSetHistoryFolder({ workspaceId: "ws-1", workspaceDirectory: tree, folder }, context);
+  const set = (folder: string | null, tree = repo.directory) => handleSetHistoryFolder({ workspaceId: "ws-1", agentId: repo.agentId, folder }, hostFor(tree));
   assert.deepEqual(await set("history/"), { savedTo: "history" });
   await repo.run(repo.directory, "start", "First run");
   await repo.run(repo.directory, "activity", "add", "Did a thing");
@@ -2363,7 +2410,7 @@ test("run history only goes to folders inside the repo", async (t) => {
     "nested/.git/runs",
     "nested\\.GIT\\runs",
   ]) {
-    await assert.rejects(handleSetHistoryFolder({ workspaceId: "ws-1", workspaceDirectory: repo.directory, folder }, context), `rejects "${folder}"`);
+    await assert.rejects(handleSetHistoryFolder({ workspaceId: "ws-1", agentId: repo.agentId, folder }, hostFor(repo.directory)), `rejects "${folder}"`);
   }
 });
 
@@ -2477,7 +2524,7 @@ test("the folder picker lists the repo's folders, without .git or links", async 
   await mkdir(join(repo.directory, ".scratch"));
   await writeFile(join(repo.directory, "README.md"), "");
   await symlink(tmpdir(), join(repo.directory, "elsewhere"));
-  const list = (folder: string) => handleListFolders({ workspaceId: "ws-1", workspaceDirectory: repo.directory, folder }, context);
+  const list = (folder: string) => handleListFolders({ workspaceId: "ws-1", agentId: repo.agentId, folder }, hostFor(repo.directory));
   assert.deepEqual(await list(""), { folder: "", folders: [".scratch", "src"] });
   assert.deepEqual(await list("src"), { folder: "src", folders: ["app"] });
   assert.deepEqual(await list("new/folder"), { folder: "new/folder", folders: [] }, "a folder that doesn't exist yet is empty");
@@ -2501,7 +2548,7 @@ test("git never runs from the repo, so a program the repo commits named git neve
   await writeFile(join(repo.directory, "git"), `#!/bin/sh\ntouch "${ran}"\nexit 1\n`, { mode: 0o755 });
   // Windows looks for a program in the folder it starts in before PATH. A "."
   // first on PATH does the same here.
-  const result = await withPathFirst(".", () => handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: repo.directory }, context));
+  const result = await withPathFirst(".", () => handleGetDashboard({ workspaceId: "ws-1", agentId: repo.agentId }, hostFor(repo.directory)));
   assert.deepEqual((await readdir(repo.directory)).toSorted(), [".git", "git"], "the repo's git never ran");
   assert.ok("dashboard" in result);
   assert.equal(result.inRepo, true, "the real git answered for the repo");
@@ -2511,9 +2558,11 @@ test("when git fails in a repo, the panel doesn't offer saving, and git is asked
   const broken = await mkdtemp(join(tmpdir(), "progress-broken-git-"));
   t.after(() => rm(broken, { recursive: true, force: true }));
   await writeFile(join(broken, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  // execFile("git") resolves git.exe. A copy of Node is a real executable and is not git.
+  if (process.platform === "win32") await copyFile(process.execPath, join(broken, "git.exe"));
   const fresh = await newRepo(t);
   const inRepo = async () => {
-    const result = await handleGetDashboard({ workspaceId: "ws-1", workspaceDirectory: fresh.directory }, context);
+    const result = await handleGetDashboard({ workspaceId: "ws-1", agentId: fresh.agentId }, hostFor(fresh.directory));
     assert.ok("dashboard" in result);
     return result.inRepo;
   };

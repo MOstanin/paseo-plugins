@@ -4,9 +4,9 @@ import { answerSchema, type SendResult } from "./answers.ts";
 import type { Dashboard } from "./dashboard.ts";
 import type { WhatsNew } from "./whats-new.ts";
 
-// `panelOpened`: the Progress panel has been opened for this worktree before.
-// `root`: the worktree root the file was read from, which stored paths are
-// relative to. It can sit above the workspace directory.
+// `panelOpened`: the Progress panel has been opened for this chat before.
+// `root`: the chat's primary checkout. Paths recorded there are relative to it.
+// A path recorded in another checkout carries its own origin.
 // `file`: where the progress file is, for people. `savedTo`: the repo folder
 // each run is saved to, or null when history stays on this computer.
 // `inRepo`: saving history needs a git repo to keep the choice in.
@@ -26,7 +26,7 @@ export const getDashboard = defineRpc({
   name: "progress.get",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
     // The version the caller already has; if it's current, the reply is `unchanged`.
     since: z.string().optional(),
   }),
@@ -40,14 +40,14 @@ export const getAttention = defineRpc({
   name: "progress.attention",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
   }),
   output: z.custom<AttentionResult>(),
 });
 
 const answerTarget = z.object({
   workspaceId: z.string().min(1),
-  workspaceDirectory: z.string().min(1),
+  agentId: z.string().min(1),
   questionId: z.string().min(1),
   // Tells the question from one an earlier run asked.
   askedAt: z.string().min(1),
@@ -73,7 +73,7 @@ export const markPanelOpened = defineRpc({
   name: "progress.panel.opened",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
   }),
   output: z.object({}),
 });
@@ -137,25 +137,23 @@ export const readSkill = defineRpc({
   output: z.object({ markdown: z.string(), description: z.string() }),
 });
 
-// The folders inside one folder of the worktree ("" is the top), for the
-// folder picker.
+// The folders inside one folder of the chat's primary checkout ("" is the top).
 export const listFolders = defineRpc({
   name: "progress.folders.list",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
     folder: z.string(),
   }),
   output: z.object({ folder: z.string(), folders: z.array(z.string()) }),
 });
 
-// Starts saving each run to a folder in the repo (relative to the worktree
-// root), for every worktree of the repo, or stops when `folder` is null.
+// Starts saving each run into the chat's primary checkout, or stops when `folder` is null.
 export const setHistoryFolder = defineRpc({
   name: "progress.history.set",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
     folder: z.string().nullable(),
   }),
   output: z.object({ savedTo: z.string().nullable() }),
@@ -166,7 +164,7 @@ export const openDeliverable = defineRpc({
   name: "progress.deliverable.open",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
     // A deliverable ("D3") or a question attachment ("Q7.2").
     ref: z.string().min(1),
   }),
@@ -177,7 +175,7 @@ export const canOpenOnHost = defineRpc({
   name: "progress.host.can-open",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
   }),
   output: z.object({ canOpen: z.boolean() }),
 });
@@ -187,14 +185,14 @@ export const previewDeliverable = defineRpc({
   name: "progress.deliverable.preview",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
     // A deliverable ("D3") or a question attachment ("Q7.2").
     ref: z.string().min(1),
   }),
   output: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("image"), dataUri: z.string(), bytes: z.number() }),
-    z.object({ kind: z.literal("video"), mimeType: z.string(), bytes: z.number() }),
-    z.object({ kind: z.literal("pdf"), bytes: z.number() }),
+    z.object({ kind: z.literal("video"), mimeType: z.string(), bytes: z.number(), identity: z.string() }),
+    z.object({ kind: z.literal("pdf"), bytes: z.number(), identity: z.string() }),
     z.object({ kind: z.literal("text"), text: z.string(), bytes: z.number(), truncated: z.boolean() }),
     z.object({ kind: z.literal("markdown"), markdown: z.string(), bytes: z.number(), truncated: z.boolean() }),
     z.object({ kind: z.literal("folder"), entries: z.array(z.object({ name: z.string(), folder: z.boolean() })), truncated: z.boolean() }),
@@ -206,11 +204,24 @@ export const readDeliverablePiece = defineRpc({
   name: "progress.deliverable.piece",
   input: z.object({
     workspaceId: z.string().min(1),
-    workspaceDirectory: z.string().min(1),
+    agentId: z.string().min(1),
     ref: z.string().min(1),
     offset: z.number().int().min(0),
+    // The file the preview named. A later piece has to be that same file.
+    identity: z.string().optional(),
   }),
-  output: z.object({ data: z.string(), bytes: z.number() }),
+  output: z.object({ data: z.string(), bytes: z.number(), identity: z.string() }),
+});
+
+// The recorded file's path on this computer, checked again at copy time.
+export const resolveDeliverablePath = defineRpc({
+  name: "progress.deliverable.path",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().min(1),
+    ref: z.string().min(1),
+  }),
+  output: z.object({ path: z.string() }),
 });
 
 // This version's changelog notes, once after an update; null otherwise.

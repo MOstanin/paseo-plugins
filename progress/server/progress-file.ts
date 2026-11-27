@@ -60,7 +60,9 @@ export async function appendProgress<T>(
   directory: string,
   now: () => Date,
   // `events` is the latest run as it is now, oldest first.
-  write: (state: { dashboard: Dashboard; nextIds: NextIds; events: ProgressEvent[] }) => { event: EventDraft; result: T },
+  write: (
+    state: { dashboard: Dashboard; nextIds: NextIds; events: ProgressEvent[] },
+  ) => { event: EventDraft; result: T } | Promise<{ event: EventDraft; result: T }>,
   // Runs before the lock is released, with the whole file as it now is.
   after?: (text: string) => Promise<void>,
 ): Promise<T> {
@@ -69,7 +71,7 @@ export async function appendProgress<T>(
     const text = (await readText(directory)) ?? "";
     const parsed = parseProgress(text);
     const { dashboard, nextIds } = reduceProgress(parsed, now());
-    const { event, result } = write({ dashboard, nextIds, events: latestRun(parsed.events).map((line) => line.event) });
+    const { event, result } = await write({ dashboard, nextIds, events: latestRun(parsed.events).map((line) => line.event) });
     const checked = eventSchema.safeParse({ v: EVENT_VERSION, ts: now().toISOString(), ...withoutUndefined(event) });
     if (!checked.success) {
       throw new InvalidEvent(checked.error.issues.map((issue) => `${issue.path.join(".") || "value"}: ${issue.message}`).join("; "));

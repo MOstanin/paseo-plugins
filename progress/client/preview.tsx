@@ -31,6 +31,8 @@ type PreviewProps = {
   colors: Colors;
   attachment: Attachment;
   workspaceId: string;
+  hostId?: string;
+  agentId?: string;
   workspaceDirectory: string;
   onOpenOnHost(): void;
   onCopyPath(): void;
@@ -45,6 +47,8 @@ export function PreviewContent({
   colors,
   attachment,
   workspaceId,
+  hostId = "",
+  agentId = "",
   workspaceDirectory,
   onOpenOnHost,
   onCopyPath,
@@ -70,32 +74,37 @@ export function PreviewContent({
   const queryClient = useQueryClient();
   const canOpen =
     useQuery({
-      queryKey: ["progress", "can-open", workspaceId],
-      queryFn: () => checkHost({ workspaceId, workspaceDirectory }),
+      queryKey: ["progress", "can-open", hostId, agentId, workspaceId],
+      queryFn: () => checkHost({ workspaceId, agentId }),
       staleTime: Infinity,
     }).data?.canOpen === true && isHostOpenable(attachment);
-  const loadingKey = (target: Attachment) => ["progress", "preview-loading", workspaceId, target.ref, target.path];
+  const fileRevision = (target: Attachment) => target.revision ?? "";
+  // The revision is on the attachment before the preview RPC, so progress has a key to update.
+  const loadingKey = (target: Attachment) => ["progress", "preview-loading", hostId, agentId, target.ref, fileRevision(target)];
   const previewQuery = (target: Attachment) => ({
-    queryKey: ["progress", "preview", workspaceId, target.ref, target.path],
+    queryKey: ["progress", "preview", hostId, agentId, target.ref, fileRevision(target)],
     // An image or video's shape is measured here and cached with it, not held in
     // this component: Paseo remounts it when `onLong` flips the host's scrolling,
     // and a remount that forgot the shape fell back to 16:10, flipped `long` back,
     // and so on, so a tall image made the dialog jump between two sizes until closed.
     queryFn: async () => {
-      const data = await fetchPreview({ workspaceId, workspaceDirectory, ref: target.ref });
+      const data = await fetchPreview({ workspaceId, agentId, ref: target.ref });
       if (data.kind === "image") return { ...data, ...(await imageSize(data.dataUri)) };
       if (data.kind !== "video" && data.kind !== "pdf") return data;
+      const opened = data.identity;
       queryClient.setQueryData(loadingKey(target), 0);
       const blob = await loadPieces({
         bytes: data.bytes,
         mimeType: data.kind === "video" ? data.mimeType : PDF_MIME_TYPE,
-        readPiece: (offset) => readPiece({ workspaceId, workspaceDirectory, ref: target.ref, offset }),
+        identity: opened,
+        readPiece: (offset, identity) => readPiece({ workspaceId, agentId, ref: target.ref, offset, identity: identity ?? opened }),
         onProgress: (loaded) => queryClient.setQueryData(loadingKey(target), loaded / data.bytes),
       });
       return data.kind === "video" ? { ...data, blob, ratio: await videoRatio(blob) } : { ...data, blob };
     },
-    staleTime: isPieced(previewKind(target.path ?? "")) ? Infinity : 30_000,
-    gcTime: 30_000,
+    // A folder child has no stat revision. Drop it when the dialog closes so the next open cannot reuse it.
+    staleTime: fileRevision(target) === "" ? 0 : isPieced(previewKind(target.path ?? "")) ? Infinity : 30_000,
+    gcTime: fileRevision(target) === "" ? 0 : 30_000,
     // A file that's missing, too large or outside the worktree fails the same way
     // every time, so the reason shows at once instead of after seconds of retries.
     retry: false,
@@ -166,7 +175,7 @@ export function PreviewContent({
   // else is measured, and once it's too tall it stays long: Paseo remounting the
   // content when the dialog stops scrolling, an image that fails and shrinks, or a
   // diagram that grows can't flip it back. Kept in the query cache to survive the remount.
-  const longKey = ["progress", "preview-long", workspaceId, attachment.ref, attachment.path];
+  const longKey = ["progress", "preview-long", hostId, agentId, attachment.ref, fileRevision(attachment)];
   const latched = useQuery({ queryKey: longKey, queryFn: () => false, enabled: false }).data === true;
   const data = preview.data;
   const markdown = data?.kind === "markdown" ? data.markdown : null;

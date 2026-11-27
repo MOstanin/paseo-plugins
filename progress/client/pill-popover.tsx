@@ -1,4 +1,4 @@
-import { type PluginButtonContentProps, useWorkspace } from "@getpaseo/plugin/client";
+import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import React, { useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -27,18 +27,19 @@ const shownQuestions = new Map<string, string>();
 
 // What the pill opens: the open questions with their Send and Copy buttons, and anything
 // stuck, so the user can answer without leaving the chat.
-export function AttentionPopover({ theme, host, layout, workspaceId, close, openPanel }: PluginButtonContentProps & { openPanel(): void }) {
+export function AttentionPopover(props: PluginButtonContentProps & { openPanel(): void }) {
+  const { theme, host, layout, workspaceId, close, openPanel } = props;
+  const agentId = "agentId" in props ? props.agentId : "";
   const { messages: m } = useProgressLanguage();
   const colors = theme.colors;
   // Paseo draws the desktop popover on surface1 and the phone sheet on surface0.
   const onSurface1 = !layout.compact;
   // Pressed with a finger: the phone apps, and any phone-sized screen, browsers included.
   const touch = layout.compact || layout.platform !== "web";
-  const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
-  const query = useDashboard(host.id, workspaceId, directory);
+  const query = useDashboard(host.id, workspaceId, agentId || null);
   const dashboard = query.data?.configured ? query.data.dashboard : null;
-  // Stored paths are relative to the worktree root, which can sit above the workspace directory.
-  const root = query.data?.root ?? directory ?? "";
+  // Stored paths are relative to the primary checkout the server reports.
+  const root = query.data?.root ?? "";
   const copy = useCopy();
   // Previews open in a dialog over the popover, which stays open to return to.
   // Links and other files leave Paseo, so the popover closes for those.
@@ -46,6 +47,7 @@ export function AttentionPopover({ theme, host, layout, workspaceId, close, open
   const group = useRef<Attachment[]>([]);
   const opener = useAttachmentOpener({
     workspaceId,
+    agentId,
     workspaceDirectory: root,
     onPreview: (attachment) => setPreviewing({ attachment, group: galleryFiles(group.current) }),
   });
@@ -56,6 +58,8 @@ export function AttentionPopover({ theme, host, layout, workspaceId, close, open
           colors={colors}
           dashboard={dashboard}
           workspaceId={workspaceId}
+          hostId={host.id}
+          chatId={agentId}
           root={root}
           compact={layout.compact}
           touch={touch}
@@ -80,7 +84,7 @@ export function AttentionPopover({ theme, host, layout, workspaceId, close, open
         colors={colors}
         now={Date.now()}
         onClose={() => setPreviewing(null)}
-        context={{ workspaceId, workspaceDirectory: root }}
+        context={{ workspaceId, hostId: host.id, agentId, workspaceDirectory: root }}
         root={previewing ? { kind: "preview", ...previewing, fullScreen: false } : null}
       />
       <View style={{ paddingTop: touch ? 12 : 8, borderTopWidth: 1, borderTopColor: colors.border }}>
@@ -158,6 +162,8 @@ export function AttentionList({
   colors,
   dashboard,
   workspaceId,
+  hostId,
+  chatId,
   root,
   compact,
   touch,
@@ -169,6 +175,8 @@ export function AttentionList({
   colors: Colors;
   dashboard: Dashboard;
   workspaceId: string;
+  hostId: string;
+  chatId: string;
   // The worktree root the attachments' paths are relative to.
   root: string;
   compact: boolean;
@@ -233,6 +241,8 @@ export function AttentionList({
               now={now}
               root={root}
               workspaceId={workspaceId}
+              hostId={hostId}
+              chatId={chatId}
               onSurface1={onSurface1}
               onOpenAttachment={onOpenAttachment}
               onSent={() => {

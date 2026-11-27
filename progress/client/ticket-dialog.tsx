@@ -18,7 +18,13 @@ import { WriteUp } from "./write-up";
 import { useProgressLanguage } from "./language";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
-type AttachmentContext = { workspaceId: string; workspaceDirectory: string; navigation?: PluginWorkspacePanelProps["navigation"] };
+type AttachmentContext = {
+  workspaceId: string;
+  hostId?: string;
+  agentId?: string;
+  workspaceDirectory: string;
+  navigation?: PluginWorkspacePanelProps["navigation"];
+};
 
 // A ticket's story, opened from its row: where its time went, and what came out
 // of it. Its questions and previews open in the same dialog (see StackedDialog).
@@ -124,6 +130,7 @@ export function TicketStoryView({
                 colors={colors}
                 source={source}
                 workspaceId={context.workspaceId}
+                agentId={context.agentId}
                 workspaceDirectory={context.workspaceDirectory}
                 onOpen={onOpenAttachment}
               />

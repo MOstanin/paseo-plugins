@@ -11,18 +11,18 @@ const sending = new Set<string>();
 
 // Gives answers to the agent that asked, through the plugin's server, which
 // holds them while the agent works.
-export function useSendAnswer({ workspaceId, root }: { workspaceId: string; root: string }) {
+export function useSendAnswer({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
   const { messages: m } = useProgressLanguage();
   const toast = useToast();
   const requestSend = useRpc(sendAnswer);
   const requestCancel = useRpc(cancelAnswer);
   const queryClient = useQueryClient();
-  const target = (question: Question) => ({ workspaceId, workspaceDirectory: root, questionId: question.id, askedAt: question.askedAt });
+  const target = (question: Question) => ({ workspaceId, agentId, questionId: question.id, askedAt: question.askedAt });
   const refresh = () => void queryClient.invalidateQueries({ queryKey: ["progress", "dashboard"] });
   return {
     // Whether the server has the answer: sent, waiting, or held for another try.
     async send(question: Question, answer: Answer, now = false): Promise<boolean> {
-      const key = `${workspaceId}:${question.askedAt}:${question.id}`;
+      const key = `${agentId}:${question.askedAt}:${question.id}`;
       if (sending.has(key)) return false;
       sending.add(key);
       try {

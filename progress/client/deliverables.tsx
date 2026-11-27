@@ -7,8 +7,8 @@ import { opensInTab } from "../shared/attachments";
 import { localLinkTarget } from "../shared/markdown";
 import {
   type Attachment,
-  absolutePath,
   attachmentIcon,
+  tabTarget,
   deliverableAttachment,
   followPageLink,
   PageLink,
@@ -39,6 +39,8 @@ export function DeliverablesList({
   deliverables,
   now,
   workspaceId,
+  hostId = "",
+  agentId,
   workspaceDirectory,
   navigation,
 }: {
@@ -46,19 +48,22 @@ export function DeliverablesList({
   now: number;
   deliverables: Deliverable[];
   workspaceId: string;
+  hostId?: string;
+  agentId?: string;
   workspaceDirectory: string;
   navigation: Navigation;
 }) {
   const { messages: m, locale } = useProgressLanguage();
   const [previewing, setPreviewing] = useState<Attachment | null>(null);
-  const { open, copyPath } = useAttachmentOpener({ workspaceId, workspaceDirectory, navigation, onPreview: setPreviewing });
+  const { open, copyPath } = useAttachmentOpener({ workspaceId, agentId, workspaceDirectory, navigation, onPreview: setPreviewing });
   const paged = usePaged(deliverables);
   return (
     <View>
       {paged.shown.map((deliverable, index) => {
         const attachment = deliverableAttachment(deliverable);
-        const tab = opensInTab(attachment, { platform: Platform.OS });
-        const link = pageLinkRef(attachment);
+        const target = deliverable.path ? tabTarget(attachment, workspaceDirectory) : null;
+        const tab = Boolean(target) && opensInTab(attachment, { platform: Platform.OS });
+        const link = target ? pageLinkRef(attachment) : null;
         return (
           <PressableRow
             key={deliverable.id}
@@ -95,10 +100,8 @@ export function DeliverablesList({
               </Text>
             </View>
             {/* Under Copy, so Copy still takes its own presses. */}
-            {link ? <PageLink link={link} path={absolutePath(deliverable.path!, workspaceDirectory)} /> : null}
-            {tab ? (
-              <TabButton colors={colors} label={m.openInTab(deliverable.title)} target={localLinkTarget(absolutePath(deliverable.path!, workspaceDirectory))} />
-            ) : null}
+            {link && target ? <PageLink link={link} path={target} /> : null}
+            {tab && target ? <TabButton colors={colors} label={m.openInTab(deliverable.title)} target={localLinkTarget(target)} /> : null}
             {deliverable.path ? (
               // Optical: the 22px button centers on the 18px title line.
               <PressScale
@@ -129,7 +132,7 @@ export function DeliverablesList({
         colors={colors}
         now={now}
         onClose={() => setPreviewing(null)}
-        context={{ workspaceId, workspaceDirectory, navigation }}
+        context={{ workspaceId, hostId, agentId, workspaceDirectory, navigation }}
         root={previewing ? { kind: "preview", attachment: previewing, group: galleryFiles(deliverables.map(deliverableAttachment)), fullScreen: false } : null}
       />
     </View>

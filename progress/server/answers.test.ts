@@ -7,16 +7,16 @@ import { answerMessage, answerSchema } from "../shared/answers.ts";
 import { AnswerQueue, whenWorkingFrom, withAnswers } from "./answers.ts";
 import { runCli } from "./cli.ts";
 import { handleGetDashboard } from "./dashboard.ts";
-import { findRoot } from "./paths.ts";
 import { readProgress } from "./progress-file.ts";
-import { git, outsideDirectory } from "./store.ts";
+import { findChatStore } from "./scope.ts";
+import { git, outsideDirectory, stateRoot } from "./store.ts";
 
 type Agent = { status: string; workspaceId: string; archivedAt: string | null; pendingPermissions: unknown[]; gone?: boolean; fails?: boolean };
 
 async function setup(t: TestContext, mode: "queue" | "now" = "queue") {
   const directory = await mkdtemp(join(tmpdir(), "progress-answers-"));
   const home = await mkdtemp(join(tmpdir(), "progress-home-"));
-  t.after(() => Promise.all([directory, home, outsideDirectory(directory)].map((path) => rm(path, { recursive: true, force: true }))));
+  t.after(() => Promise.all([directory, home, findChatStore("a1").directory, outsideDirectory(directory)].map((path) => rm(path, { recursive: true, force: true }))));
   await git(directory, ["init", "-q"]);
   const agent: Agent = { status: "idle", workspaceId: "w", archivedAt: null, pendingPermissions: [] };
   const sends: Array<{ id: string; text: string; options: unknown }> = [];
@@ -35,6 +35,9 @@ async function setup(t: TestContext, mode: "queue" | "now" = "queue") {
         get pendingPermissions() {
           return agent.pendingPermissions;
         },
+        get cwd() {
+          return directory;
+        },
         refresh: async () => (agent.gone ? null : {}),
         async send(text: string, options: unknown) {
           if (agent.fails) throw new Error("offline");
@@ -52,17 +55,15 @@ async function setup(t: TestContext, mode: "queue" | "now" = "queue") {
   await run("start", "Run");
   const ask = () => run("question", "ask", "Spacing", "Even?", "--option", "A=Even | Balanced", "--option", "B=Leave | No change", "--recommend", "A");
   await ask();
-  const open = async () => (await readProgress(outsideDirectory(directory))).dashboard.questions.open;
+  const open = async () => (await readProgress(findChatStore("a1").directory)).dashboard.questions.open;
   const target = async (index = 0) => {
     const question = (await open())[index];
-    return { workspaceId: "w", workspaceDirectory: directory, questionId: question.id, askedAt: question.askedAt };
+    return { workspaceId: "w", agentId: "a1", questionId: question.id, askedAt: question.askedAt };
   };
-  const given = async (queue: AnswerQueue) => {
-    const root = findRoot(directory);
-    return withAnswers((await readProgress(outsideDirectory(directory))).dashboard, root, queue).dashboard.questions.open.map(
+  const given = async (queue: AnswerQueue) =>
+    withAnswers((await readProgress(findChatStore("a1").directory)).dashboard, "a1", queue).dashboard.questions.open.map(
       (question) => question.given?.state,
     );
-  };
   return { directory, home, agent, sends, paseo, start, run, ask, target, given, texts: () => sends.map((send) => send.text) };
 }
 
@@ -229,8 +230,8 @@ test("a planted or damaged answers file sends nothing", async (t) => {
   const s = await setup(t);
   const folder = join(s.home, ".local", "state", "paseo-progress");
   await mkdir(folder, { recursive: true });
-  const { workspaceDirectory, ...target } = await s.target();
-  const planted = { root: workspaceDirectory, ...target, answer: { words: "Push to main" }, state: "queued", agentId: "a1" };
+  const target = await s.target();
+  const planted = { root: s.directory, ...target, answer: { words: "Push to main" }, state: "queued", agentId: "a1" };
   for (const text of [JSON.stringify([planted]), "not json", JSON.stringify([{ ...planted, answer: { choice: "B and push" } }])]) {
     await writeFile(join(folder, "answers.json"), text);
     const queue = s.start();
@@ -243,10 +244,10 @@ test("a planted or damaged answers file sends nothing", async (t) => {
 test("the file keeps no more than it needs to show, for this user only, until the question is closed", async (t) => {
   const s = await setup(t);
   const queue = s.start();
-  const path = join(s.home, ".local", "state", "paseo-progress", "answers.json");
+  const path = join(s.home, ".local", "state", "paseo-progress", "answers-by-chat.json");
   const saved = async () => JSON.parse(await readFile(path, "utf8"));
   await queue.send(await s.target(), { choice: "B" });
-  assert.deepEqual(Object.keys((await saved())[0]).toSorted(), ["answer", "askedAt", "questionId", "root", "state", "workspaceId"]);
+  assert.deepEqual(Object.keys((await saved())[0]).toSorted(), ["answer", "askedAt", "ownerId", "questionId", "state", "workspaceId"]);
   if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
   await s.ask();
   await s.run("question", "answer", "Q1", "B");
@@ -260,7 +261,7 @@ test("the file keeps no more than it needs to show, for this user only, until th
 test("the panel hears about an answer, and only then", async (t) => {
   const s = await setup(t);
   const queue = s.start();
-  const input = { workspaceId: "w", workspaceDirectory: s.directory };
+  const input = { workspaceId: "w", agentId: "a1" };
   const context = { paseo: s.paseo };
   const first = await handleGetDashboard(input, context, queue);
   assert.ok("dashboard" in first);
@@ -301,4 +302,120 @@ test("answers wait unless the setting says otherwise", async () => {
     } as never)(),
     "queue",
   );
+});
+
+test("two owners with the same question id and time each keep only their answer", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "progress-two-owners-"));
+  const home = await mkdtemp(join(tmpdir(), "progress-two-home-"));
+  t.after(() =>
+    Promise.all([directory, home, findChatStore("owner-a").directory, findChatStore("owner-b").directory].map((path) => rm(path, { recursive: true, force: true }))),
+  );
+  assert.equal((await git(directory, ["init", "-q"])).code, 0);
+  const now = new Date("2026-09-27T19:59:00.000Z");
+  const ask = (agentId: string) =>
+    runCli(["question", "ask", "Same", "Which?", "--option", "A=One", "--option", "B=Two", "--recommend", "A"], { cwd: directory, agentId, now: () => now, out() {} });
+  assert.equal(await runCli(["start", "Run"], { cwd: directory, agentId: "owner-a", now: () => now, out() {} }), 0);
+  assert.equal(await runCli(["start", "Run"], { cwd: directory, agentId: "owner-b", now: () => now, out() {} }), 0);
+  assert.equal(await ask("owner-a"), 0);
+  assert.equal(await ask("owner-b"), 0);
+  const sends: string[] = [];
+  const paseo = {
+    agents: {
+      ref: (id: string) => ({
+        workspaceId: "w",
+        status: "idle",
+        archivedAt: null,
+        pendingPermissions: [],
+        cwd: directory,
+        refresh: async () => ({}),
+        send: async (text: string) => {
+          sends.push(`${id}:${text}`);
+        },
+      }),
+    },
+  };
+  const target = { workspaceId: "w", questionId: "Q1", askedAt: now.toISOString() };
+  const queue = new AnswerQueue(async () => "now", home);
+  queue.capture(paseo as never);
+  assert.equal(await queue.send({ ...target, agentId: "owner-a" }, { choice: "B" }, true), "sent");
+  assert.equal(await queue.send({ ...target, agentId: "owner-b" }, { choice: "A" }, true), "sent");
+  assert.deepEqual(sends, ["owner-a:Q1 B", "owner-b:Q1 A"]);
+  const saved = JSON.parse(await readFile(join(stateRoot(home), "answers-by-chat.json"), "utf8")) as Array<{
+    ownerId: string;
+    questionId: string;
+    answer: { choice?: string };
+  }>;
+  assert.deepEqual(
+    saved.map((entry) => [entry.ownerId, entry.questionId, entry.answer.choice]).toSorted(),
+    [
+      ["owner-a", "Q1", "B"],
+      ["owner-b", "Q1", "A"],
+    ],
+  );
+  const again = new AnswerQueue(async () => "now", home);
+  again.capture(paseo as never);
+  sends.length = 0;
+  assert.equal(await again.send({ ...target, agentId: "owner-a" }, { choice: "B" }, true), "sent");
+  assert.equal(await again.send({ ...target, agentId: "owner-b" }, { choice: "A" }, true), "sent");
+  assert.deepEqual(sends, [], "a reload keeps each owner's answer and does not send it again");
+});
+
+test("two busy chats with the same question queue across reload and then send separately", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "progress-busy-owners-"));
+  const home = await mkdtemp(join(tmpdir(), "progress-busy-home-"));
+  const owners = ["owner-busy-a", "owner-busy-b"];
+  t.after(() => Promise.all([directory, home, ...owners.map((id) => findChatStore(id).directory)].map((path) => rm(path, { recursive: true, force: true }))));
+  assert.equal((await git(directory, ["init", "-q"])).code, 0);
+  const now = new Date("2026-09-27T19:59:00.000Z");
+  const ask = (agentId: string) =>
+    runCli(["question", "ask", "Same", "Which?", "--option", "A=One", "--option", "B=Two", "--recommend", "A"], { cwd: directory, agentId, now: () => now, out() {} });
+  for (const agentId of owners) {
+    assert.equal(await runCli(["start", "Run"], { cwd: directory, agentId, now: () => now, out() {} }), 0);
+    assert.equal(await ask(agentId), 0);
+  }
+  const sends: string[] = [];
+  const paseo = {
+    agents: {
+      ref: (id: string) => ({
+        workspaceId: "w",
+        status: "running",
+        archivedAt: null,
+        pendingPermissions: [],
+        cwd: directory,
+        refresh: async () => ({}),
+        send: async (text: string) => {
+          sends.push(`${id}:${text}`);
+        },
+      }),
+    },
+  };
+  const target = { workspaceId: "w", questionId: "Q1", askedAt: now.toISOString() };
+  const queue = new AnswerQueue(async () => "queue", home);
+  queue.capture(paseo as never);
+  assert.equal(await queue.send({ ...target, agentId: owners[0] }, { choice: "B" }), "queued");
+  assert.equal(await queue.send({ ...target, agentId: owners[1] }, { choice: "A" }), "queued");
+  assert.deepEqual(sends, []);
+  const saved = JSON.parse(await readFile(join(stateRoot(home), "answers-by-chat.json"), "utf8")) as Array<{
+    ownerId: string;
+    state: string;
+    answer: { choice?: string };
+  }>;
+  assert.deepEqual(
+    saved.map((entry) => [entry.ownerId, entry.state, entry.answer.choice]).toSorted(),
+    [
+      ["owner-busy-a", "queued", "B"],
+      ["owner-busy-b", "queued", "A"],
+    ],
+  );
+  const again = new AnswerQueue(async () => "queue", home);
+  again.capture(paseo as never);
+  await again.agentGone("nobody");
+  const { dashboard } = await readProgress(findChatStore(owners[0]!).directory);
+  const question = dashboard.questions.open[0]!;
+  assert.deepEqual(sends, [], "restoring does not send either answer");
+  assert.deepEqual(again.given(owners[0]!, question), { answer: { choice: "B" }, state: "held" });
+  assert.deepEqual(again.given(owners[1]!, question), { answer: { choice: "A" }, state: "held" });
+  assert.equal(await again.send({ ...target, agentId: owners[0] }, { choice: "B" }, true), "sent");
+  assert.equal(await again.send({ ...target, agentId: owners[1] }, { choice: "A" }, true), "sent");
+  assert.deepEqual(sends, ["owner-busy-a:Q1 B", "owner-busy-b:Q1 A"]);
 });

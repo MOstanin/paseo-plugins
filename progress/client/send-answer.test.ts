@@ -23,7 +23,7 @@ function sender(reply: () => unknown) {
     "@getpaseo/plugin/client/ui": { useToast: () => ({ show: (text: string) => toasts.push(text), error: (text: string) => toasts.push(`error: ${text}`) }) },
   });
   messages = h.load("client/i18n.ts").messagesFor("en");
-  const { send } = h.load("client/send-answer.ts").useSendAnswer({ workspaceId: "w", root: "/repo" });
+  const { send } = h.load("client/send-answer.ts").useSendAnswer({ workspaceId: "w", agentId: "a1" });
   return { send, toasts, requests: () => requests };
 }
 

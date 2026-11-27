@@ -15,18 +15,24 @@ export async function loadPieces({
   mimeType,
   readPiece,
   onProgress,
+  identity: expected,
 }: {
   bytes: number;
   mimeType: string;
-  readPiece(offset: number): Promise<{ data: string; bytes: number }>;
+  identity?: string;
+  readPiece(offset: number, identity?: string): Promise<{ data: string; bytes: number; identity?: string }>;
   onProgress(loaded: number): void;
 }): Promise<FileBlob> {
   const pieces: Uint8Array[] = [];
   let loaded = 0;
+  let identity = expected;
   while (loaded < bytes) {
-    const piece = await readPiece(loaded);
+    const piece = await readPiece(loaded, identity);
     const decoded = decode(piece.data);
-    if (piece.bytes !== bytes || !decoded.length) throw new FileChangedError("the file changed while it was loading. Try again.");
+    if ((identity && piece.identity !== identity) || piece.bytes !== bytes || !decoded.length) {
+      throw new FileChangedError("the file changed while it was loading. Try again.");
+    }
+    identity = piece.identity ?? identity;
     pieces.push(decoded);
     loaded += decoded.length;
     onProgress(loaded);

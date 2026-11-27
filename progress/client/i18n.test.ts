@@ -222,7 +222,6 @@ test("pill icons update same-mode titles and labels without extra polls and igno
     };
     const stop = h.load("client/pills.tsx").contributePills(h.client);
     h.agents.bootstrap([{ agent: { id: "a", workspaceId: "w" } }]);
-    h.workspaces.bootstrap([{ id: "w", workspaceDirectory: "/w", projectRootPath: "/w" }]);
     await h.flush();
     const [pill] = h.registrations;
     assert.equal(pill.button.title, attention ? "Progress needs you" : "Open Progress");

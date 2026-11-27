@@ -14,7 +14,7 @@ const SETTINGS_ID = "settings";
 export default function contribute(client: PluginClientContext) {
   const stopPills = contributePills(client);
   const panel = progressPanel();
-  const stopPanel = client.addWorkspacePanel({
+  const stopPanel = client.addAgentPanel({
     id: panel.id,
     title: "Progress",
     icon: "ListChecks",
@@ -30,8 +30,9 @@ export default function contribute(client: PluginClientContext) {
     title: "Open Progress",
     icon: "ListChecks",
     keywords: ["dashboard", "tickets", "status", "questions"],
-    context: "workspace",
+    context: "agent",
     onSelect({ openPanel }) {
+      // The command is an agent command, so this opens that agent's panel.
       openPanel(panel.id, { location: panel.location });
     },
   });

@@ -4,7 +4,7 @@ import React, { useEffect, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import { type AttentionResult, getAttention } from "../shared/rpc";
 import { isIdle, type Pill, pillFor } from "./pill-state";
-import { observeDirectory, type PaseoAgentUpdate, type PaseoWorkspaceUpdate } from "./directory";
+import { observeDirectory, type PaseoAgentUpdate } from "./directory";
 import { onPanelOpened } from "./panel-opened";
 import { IconSwap } from "./motion";
 import { Spinner } from "./spinner";
@@ -22,35 +22,27 @@ export function progressPanel(): { id: "progress"; location: "explorer" } {
   return { id: "progress", location: "explorer" };
 }
 
-type Workspace = { id: string; workspaceDirectory?: string; projectRootPath: string; status?: string };
+type ListedAgent = { id: string; workspaceId?: string | null; hostId?: string; status?: string };
 
-function directoryOf(workspace: Workspace): string {
-  return workspace.workspaceDirectory ?? workspace.projectRootPath;
-}
-
-// A pill above the message box for every agent whose workspace has something
-// to show; pill-state.ts decides what. Questions or something stuck open a
-// popover with the questions, their Copy buttons and a way into the panel.
-// The other pills open the panel. Paseo can't open a panel without switching
-// to its workspace, so the first-run pill is a nudge in that workspace rather
-// than opening the panel on its own.
+// A pill above the message box for every agent that has something to show;
+// pill-state.ts decides what. Questions or something stuck open a popover.
+// The other pills open that agent's panel.
 export function contributePills(client: PluginClientContext) {
-  const workspaces = new Map<string, string>();
-  // The last report per workspace; pillFor turns it into what the pill shows.
+  // One report per agent. This client is one host; the panel event still names its host.
   const reports = new Map<string, AttentionResult>();
   const running = new Set<string>();
   let locale = resolveLocale("system");
   const phone = Platform.OS !== "web";
   const pillOf = (workspaceId: string) => pillFor(reports.get(workspaceId), { phone, running: running.has(workspaceId) }, messagesFor(locale));
-  // Bumped on each report so a poll that was already in flight can't bring the pill back.
-  let openedReports = 0;
+  // Per chat, so opening one panel cannot retire another chat's in-flight poll.
+  const openedGeneration = new Map<string, number>();
   const listeners = new Set<() => void>();
   const pills = new Map<string, { workspaceId: string; label: string; title: string; mode: Pill["mode"]; pill: PluginButtonRegistration }>();
   const pending = new Set<string>();
   // Polls left before an idle workspace is checked again, and when each was last checked.
   const idleWait = new Map<string, number>();
   const checkedAt = new Map<string, number>();
-  let agents: Array<{ id: string; workspaceId?: string | null }> = [];
+  let agents: ListedAgent[] = [];
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -78,7 +70,7 @@ export function contributePills(client: PluginClientContext) {
           listeners.delete(listener);
         };
       },
-      () => pillOf(props.workspaceId)?.icon ?? "checklist",
+      () => ("agentId" in props && props.agentId ? pillOf(props.agentId)?.icon : undefined) ?? "checklist",
     );
     return (
       <IconSwap swapKey={icon} size={props.size}>
@@ -96,19 +88,25 @@ export function contributePills(client: PluginClientContext) {
   }
 
   const panel = progressPanel();
-  const openPanel = (workspaceId: string) => {
-    client.openPanel(panel.id, { workspaceId, location: panel.location });
+  const openPanel = (workspaceId: string, agentId: string) => {
+    client.openPanel(panel.id, { workspaceId, agentId, location: panel.location });
   };
 
-  const buttonFor = (workspaceId: string, mode: Pill["mode"], label: string) =>
+  const buttonFor = (agent: ListedAgent, mode: Pill["mode"], label: string) =>
     mode === "attention"
       ? { title: messagesFor(locale).needsYou, icon: PillIcon, label, behavior: { kind: "popover" as const, Content: PillContent } }
-      : { title: messagesFor(locale).openProgress, icon: PillIcon, label, behavior: { kind: "action" as const, onPress: () => openPanel(workspaceId) } };
+      : {
+          title: messagesFor(locale).openProgress,
+          icon: PillIcon,
+          label,
+          behavior: { kind: "action" as const, onPress: () => openPanel(agent.workspaceId ?? "", agent.id) },
+        };
 
   function PillContent(props: PluginButtonContentProps) {
+    const agentId = "agentId" in props ? props.agentId : "";
     return (
       <ProgressLanguageProvider>
-        <AttentionPopover {...props} openPanel={() => openPanel(props.workspaceId)} />
+        <AttentionPopover {...props} openPanel={() => openPanel(props.workspaceId, agentId)} />
       </ProgressLanguageProvider>
     );
   }
@@ -119,7 +117,7 @@ export function contributePills(client: PluginClientContext) {
     for (const agent of agents) {
       const workspaceId = agent.workspaceId;
       if (!workspaceId) continue;
-      const wanted = pillOf(workspaceId);
+      const wanted = pillOf(agent.id);
       if (!wanted) continue;
       const { mode, label } = wanted;
       const title = mode === "attention" ? messagesFor(locale).needsYou : messagesFor(locale).openProgress;
@@ -131,10 +129,10 @@ export function contributePills(client: PluginClientContext) {
       }
       const entry = pills.get(agent.id);
       if (!entry) {
-        const pill = client.addComposerPill({ id: "progress-attention", workspaceId, agentId: agent.id, button: buttonFor(workspaceId, mode, label) });
+        const pill = client.addComposerPill({ id: "progress-attention", workspaceId, agentId: agent.id, button: buttonFor(agent, mode, label) });
         pills.set(agent.id, { workspaceId, title, label, mode, pill });
       } else if (entry.mode !== mode) {
-        entry.pill.update(buttonFor(workspaceId, mode, label));
+        entry.pill.update(buttonFor(agent, mode, label));
         Object.assign(entry, { mode, label, title });
       } else if (entry.label !== label || entry.title !== title) {
         entry.pill.update({ label, title });
@@ -152,123 +150,94 @@ export function contributePills(client: PluginClientContext) {
   const redrawIcons = () => {
     for (const listener of listeners) listener();
   };
-  const setReport = (workspaceId: string, next: AttentionResult | undefined) => {
-    if (next) reports.set(workspaceId, next);
-    else reports.delete(workspaceId);
+  const setReport = (agentId: string, next: AttentionResult | undefined) => {
+    if (next) reports.set(agentId, next);
+    else reports.delete(agentId);
     redrawIcons();
   };
-  const setRunning = (workspace: Workspace) => {
-    const isRunning = workspace.status === "running";
-    if (running.has(workspace.id) === isRunning) return;
-    if (isRunning) running.add(workspace.id);
-    else running.delete(workspace.id);
+  const setRunning = (agent: ListedAgent) => {
+    const isRunning = agent.status === "running";
+    if (running.has(agent.id) === isRunning) return;
+    if (isRunning) running.add(agent.id);
+    else running.delete(agent.id);
     redrawIcons();
   };
 
-  // Only workspaces with an agent can show a pill, so only those are read.
-  const refresh = async (workspaceId: string) => {
-    const directory = workspaces.get(workspaceId);
-    if (stopped || !directory || pending.has(workspaceId)) return;
-    pending.add(workspaceId);
-    checkedAt.set(workspaceId, Date.now());
-    const reportsBefore = openedReports;
+  const refresh = async (agentId: string) => {
+    const agent = agents.find((item) => item.id === agentId);
+    if (stopped || !agent?.workspaceId || pending.has(agentId)) return;
+    pending.add(agentId);
+    checkedAt.set(agentId, Date.now());
+    const generation = openedGeneration.get(agentId) ?? 0;
     try {
-      const result = await client.rpc(getAttention, { workspaceId, workspaceDirectory: directory });
-      if (stopped || workspaces.get(workspaceId) !== directory) return;
+      const result = await client.rpc(getAttention, { workspaceId: agent.workspaceId, agentId });
+      if (stopped || !agents.some((item) => item.id === agentId && item.workspaceId === agent.workspaceId)) return;
       // The panel was opened while this poll was in flight: its answer is already out of date.
-      setReport(workspaceId, openedReports === reportsBefore ? result : { ...result, panelOpened: true });
-      if (isIdle(result)) idleWait.set(workspaceId, IDLE_POLL_EVERY - 1);
-      else idleWait.delete(workspaceId);
+      const openedSince = (openedGeneration.get(agentId) ?? 0) !== generation;
+      setReport(agentId, openedSince ? { ...result, panelOpened: true } : result);
+      if (isIdle(result)) idleWait.set(agentId, IDLE_POLL_EVERY - 1);
+      else idleWait.delete(agentId);
       publish();
     } catch {
       /* Try again on the next poll. */
     } finally {
-      pending.delete(workspaceId);
+      pending.delete(agentId);
     }
   };
-  const watched = () => new Set(agents.flatMap((agent) => (agent.workspaceId && workspaces.has(agent.workspaceId) ? [agent.workspaceId] : [])));
-  const due = (workspaceId: string) => {
-    const wait = idleWait.get(workspaceId);
+  const watched = () => agents.flatMap((agent) => (agent.workspaceId ? [agent.id] : []));
+  const due = (agentId: string) => {
+    const wait = idleWait.get(agentId);
     if (!wait) return true;
-    idleWait.set(workspaceId, wait - 1);
+    idleWait.set(agentId, wait - 1);
     return false;
   };
   // An agent update can mean a new run; check soon, but not on every update.
-  const nudge = (workspaceId: string) => {
-    if (Date.now() - (checkedAt.get(workspaceId) ?? 0) >= PILL_POLL_MS) void refresh(workspaceId);
+  const nudge = (agentId: string) => {
+    if (Date.now() - (checkedAt.get(agentId) ?? 0) >= PILL_POLL_MS) void refresh(agentId);
   };
-  // The next poll doesn't wait on this one: a slow worktree can't hold up every pill.
-  // `pending` already stops a second check of the same worktree overlapping.
+  // The next poll doesn't wait on this one: a slow chat can't hold up every pill.
   const sync = () => {
-    for (const workspaceId of [...watched()].filter(due)) void refresh(workspaceId);
+    for (const agentId of watched().filter(due)) void refresh(agentId);
     if (!stopped) timer = setTimeout(sync, PILL_POLL_MS);
   };
-  const forget = (workspaceId: string) => {
-    workspaces.delete(workspaceId);
-    idleWait.delete(workspaceId);
-    checkedAt.delete(workspaceId);
-    running.delete(workspaceId);
-    setReport(workspaceId, undefined);
-  };
 
-  const stopWorkspaces = observeDirectory({
-    list: (options) => client.paseo.workspaces.list(options),
-    select: (message) => (message.type === "workspace_update" ? message.payload : undefined),
-    snapshot: (entries) => {
-      const next = new Map((entries as Workspace[]).map((workspace) => [workspace.id, directoryOf(workspace)]));
-      for (const id of Array.from(workspaces.keys())) if (!next.has(id)) forget(id);
-      for (const workspace of entries as Workspace[]) setRunning(workspace);
-      const hasAgent = new Set(agents.map((agent) => agent.workspaceId));
-      for (const [id, directory] of next) {
-        if (workspaces.get(id) !== directory) {
-          workspaces.set(id, directory);
-          if (hasAgent.has(id)) void refresh(id);
-        }
-      }
-      publish();
-    },
-    update: (update: PaseoWorkspaceUpdate) => {
-      if (update.kind === "remove") forget(update.id);
-      else {
-        setRunning(update.workspace as Workspace);
-        const directory = directoryOf(update.workspace as Workspace);
-        if (workspaces.get(update.workspace.id) !== directory) {
-          workspaces.set(update.workspace.id, directory);
-          if (agents.some((agent) => agent.workspaceId === update.workspace.id)) void refresh(update.workspace.id);
-        }
-      }
-      publish();
-    },
-  });
   const stopAgents = observeDirectory({
     list: (options) => client.paseo.agents.list({ ...options, filter: { includeArchived: false } }),
     select: (message) => (message.type === "agent_update" ? message.payload : undefined),
     snapshot: (entries) => {
       agents = entries.map(({ agent }) => agent);
+      for (const agent of agents) setRunning(agent);
       for (const id of watched()) if (!reports.has(id)) void refresh(id);
       publish();
     },
     update: (update: PaseoAgentUpdate) => {
       const id = update.kind === "remove" ? update.agentId : update.agent.id;
       agents = agents.filter((agent) => agent.id !== id);
-      if (update.kind !== "remove") {
+      if (update.kind === "remove") {
+        idleWait.delete(id);
+        checkedAt.delete(id);
+        running.delete(id);
+        setReport(id, undefined);
+      } else {
         agents.push(update.agent);
-        if (update.agent.workspaceId && workspaces.has(update.agent.workspaceId)) nudge(update.agent.workspaceId);
+        setRunning(update.agent);
+        if (update.agent.workspaceId) nudge(update.agent.id);
       }
       publish();
     },
   });
-  const stopOpened = onPanelOpened((workspaceId) => {
-    openedReports++;
-    const report = reports.get(workspaceId);
-    if (report) setReport(workspaceId, { ...report, panelOpened: true });
+  const stopOpened = onPanelOpened((hostId, agentId) => {
+    const agent = agents.find((item) => item.id === agentId);
+    if (agent?.hostId && hostId && agent.hostId !== hostId) return;
+    openedGeneration.set(agentId, (openedGeneration.get(agentId) ?? 0) + 1);
+    const report = reports.get(agentId);
+    if (report) setReport(agentId, { ...report, panelOpened: true });
     publish();
   });
   timer = setTimeout(sync, PILL_POLL_MS);
 
   return () => {
     stopped = true;
-    stopWorkspaces();
     stopAgents();
     stopOpened();
     if (timer) clearTimeout(timer);

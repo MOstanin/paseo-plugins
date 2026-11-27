@@ -69,6 +69,15 @@ export interface Deliverable {
   title: string;
   path?: string;
   url?: string;
+  // Set when the file was recorded in a checkout other than the chat's primary.
+  origin?: string;
+  originId?: string;
+  // Filled in for the panel. Not stored in the log.
+  absolute?: string;
+  // Opaque file stat from the panel read. A new value means the same path changed.
+  revision?: string;
+  tab?: boolean;
+  unavailable?: boolean;
   ticketId?: string;
   // Short name of the ticket, like "Ticket 03", when the ticket still exists.
   ticketLabel?: string;
@@ -353,6 +362,8 @@ export function reduceProgress(
           title: event.title,
           path: event.path,
           url: event.url,
+          ...(event.origin ? { origin: event.origin } : {}),
+          ...(event.originId ? { originId: event.originId } : {}),
           ticketId: event.ticket,
           kind: event.kind,
           addedAt: event.ts,

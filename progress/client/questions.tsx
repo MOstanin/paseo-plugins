@@ -46,6 +46,9 @@ export function useCopy() {
 // Where a question's attachments open: the panel's workspace, and its browser.
 export interface AttachmentContext {
   workspaceId: string;
+  hostId?: string;
+  agentId?: string;
+  // The primary checkout, used only when a file has no server-checked tab target.
   workspaceDirectory: string;
   navigation?: PluginWorkspacePanelProps["navigation"];
 }
@@ -242,6 +245,8 @@ export function QuestionView({
   now,
   root,
   workspaceId,
+  hostId = "",
+  chatId = "",
   onCopy,
   onSent,
   onOpenAttachment,
@@ -253,6 +258,8 @@ export function QuestionView({
   // The worktree root the attachments' paths are relative to.
   root: string;
   workspaceId: string;
+  hostId?: string;
+  chatId?: string;
   onCopy(answer: string): void;
   onSent(): void;
   onOpenAttachment(attachment: Attachment, group: Attachment[]): void;
@@ -271,6 +278,8 @@ export function QuestionView({
         now={now}
         root={root}
         workspaceId={workspaceId}
+        hostId={hostId}
+        chatId={chatId}
         onSurface1
         onCopy={onCopy}
         onSent={onSent}
@@ -331,6 +340,8 @@ export function QuestionDetail({
   now,
   root,
   workspaceId,
+  hostId = "",
+  chatId = "",
   onCopy,
   onSent,
   onOpenAttachment,
@@ -341,6 +352,8 @@ export function QuestionDetail({
   now: number;
   root: string;
   workspaceId: string;
+  hostId?: string;
+  chatId?: string;
   onCopy(answer: string): void;
   // A choice went out to the agent that asked.
   onSent(): void;
@@ -382,7 +395,7 @@ export function QuestionDetail({
                 question={question}
                 letter={option.letter}
                 workspaceId={workspaceId}
-                root={root}
+                chatId={chatId}
                 onCopy={() => onCopy(option.letter)}
                 onSent={onSent}
               />
@@ -392,17 +405,18 @@ export function QuestionDetail({
       })}
       {!question.answer ? (
         <OwnAnswer
-          key={draftKey(workspaceId, question)}
+          key={draftKey(hostId, chatId, question)}
           colors={colors}
           button={button}
           question={question}
           workspaceId={workspaceId}
-          root={root}
+          hostId={hostId}
+          chatId={chatId}
           onCopy={onCopy}
           onSent={onSent}
         />
       ) : null}
-      {!question.answer && question.given ? <GivenAnswerRow colors={colors} button={button} question={question} workspaceId={workspaceId} root={root} /> : null}
+      {!question.answer && question.given ? <GivenAnswerRow colors={colors} button={button} question={question} workspaceId={workspaceId} chatId={chatId} /> : null}
       {question.background ? <Markdown>{question.background}</Markdown> : null}
       <AttachmentList colors={colors} attachments={questionAttachments(question)} root={root} onOpen={onOpenAttachment} />
       <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
@@ -420,7 +434,7 @@ type AnswerButtonsProps = {
   question: Question;
   letter: string;
   workspaceId: string;
-  root: string;
+  chatId?: string;
   onCopy(): void;
   onSent(): void;
 };
@@ -433,9 +447,9 @@ function AnswerButtons(props: AnswerButtonsProps) {
 }
 
 function SendOrCopy({ agentId, ...props }: AnswerButtonsProps & { agentId: string }) {
-  const { colors, button, question, letter, workspaceId, root, onSent } = props;
+  const { colors, button, question, letter, workspaceId, chatId = "", onSent } = props;
   const { messages: m } = useProgressLanguage();
-  const { send } = useSendAnswer({ workspaceId, root });
+  const { send } = useSendAnswer({ workspaceId, agentId: chatId });
   // Only an agent in this workspace: the progress file names the agent, and
   // another workspace's agent has no business with this answer.
   const here = useAgent(agentId, (agent) => agent.workspaceId === workspaceId);

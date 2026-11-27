@@ -6,7 +6,7 @@ import { Text, View } from "react-native";
 import { previewKind } from "../shared/attachments";
 import { previewDeliverable } from "../shared/rpc";
 import { flattenHeadings, dropTitle, markdownExcerpt, textExcerpt } from "../shared/markdown";
-import { type Attachment, absolutePath, attachmentIcon, followPageLink, PageLink, pageLinkRef } from "./attachments";
+import { type Attachment, attachmentIcon, followPageLink, PageLink, pageLinkRef, tabTarget } from "./attachments";
 import { OutsideNotice } from "./preview";
 import { PressableRow } from "./row";
 import { errorText } from "./errors";
@@ -23,12 +23,14 @@ export function WriteUp({
   colors,
   source,
   workspaceId,
+  agentId = "",
   workspaceDirectory,
   onOpen,
 }: {
   colors: Colors;
   source: Attachment;
   workspaceId: string;
+  agentId?: string;
   workspaceDirectory: string;
   onOpen(attachment: Attachment, group: Attachment[]): void;
 }) {
@@ -38,7 +40,7 @@ export function WriteUp({
   // The same query as the preview dialog, so opening the file after reading here is instant.
   const preview = useQuery({
     queryKey: ["progress", "preview", workspaceId, source.ref, source.path],
-    queryFn: () => fetchPreview({ workspaceId, workspaceDirectory, ref: source.ref }),
+    queryFn: () => fetchPreview({ workspaceId, agentId, ref: source.ref }),
     staleTime: 30_000,
     enabled: readable,
   });
@@ -91,7 +93,7 @@ export function WriteUp({
           }}
           grow
         >
-          {link ? <PageLink link={link} path={absolutePath(source.path!, workspaceDirectory)} /> : null}
+          {link ? <PageLink link={link} path={tabTarget(source, workspaceDirectory) ?? ""} /> : null}
         </TextButton>
         <View style={{ flex: 1 }} />
         {parts?.more ? <TextButton colors={colors} label={all ? m.showLess : m.readMore} onPress={() => setAll(!all)} expanded={all} /> : null}

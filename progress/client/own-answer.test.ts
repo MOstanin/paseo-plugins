@@ -160,7 +160,7 @@ test("the user's own answer goes to the server for the question it's about", asy
   assert.deepEqual(JSON.parse(JSON.stringify(f.requests)), [
     {
       name: "progress.answer.send",
-      input: { workspaceId: "w", workspaceDirectory: "/repo", questionId: "Q2", askedAt: question.askedAt, answer: { words: "Bigger, please" }, now: false },
+      input: { workspaceId: "w", agentId: "", questionId: "Q2", askedAt: question.askedAt, answer: { words: "Bigger, please" }, now: false },
     },
   ]);
   assert.equal(f.closed(), 1);
@@ -261,7 +261,7 @@ test("each question keeps a draft of its own", () => {
   assert.equal(f.open({ id: "Q3" }).input.value, "");
   assert.equal(f.open({ askedAt: "2026-11-26T12:00:00Z" }).input.value, "", "asked again");
   assert.equal(f.open({ agentId: "a2" }).input.value, "", "asked by another agent");
-  assert.equal(f.open({}, "w2").input.value, "", "in another workspace");
+  assert.equal(f.open({}, "w2").input.value, "For Q2", "a workspace does not pick the chat");
   assert.equal(f.open({}).input.value, "For Q2");
 });
 

@@ -11,7 +11,7 @@ import type { AgentToolContext, PluginServerContext, PluginSessionOpenRequest } 
 import type { z } from "zod";
 import { PROGRESS_TOOL_NAMES } from "../shared/tools.ts";
 import { readProgress } from "./progress-file.ts";
-import { outsideDirectory } from "./store.ts";
+import { findChatStore } from "./scope.ts";
 import { ANSWER_NOTE, attachProgressTools, progressTools, toolsState } from "./tool.ts";
 
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -30,7 +30,7 @@ function context(cwd: string) {
 
 async function worktree(t: TestContext) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "progress-tools-")));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => Promise.all([directory, findChatStore("agent-7").directory].map((path) => rm(path, { recursive: true, force: true }))));
   await promisify(execFile)("git", ["init", "-q"], { cwd: directory });
   return {
     directory,
@@ -41,7 +41,7 @@ async function worktree(t: TestContext) {
       return tool.execute(parsed, context(cwd));
     },
     async dashboard() {
-      return (await readProgress(outsideDirectory(directory), new Date())).dashboard;
+      return (await readProgress(findChatStore("agent-7").directory, new Date())).dashboard;
     },
   };
 }
@@ -253,6 +253,16 @@ test("a ticket added through the tool can start in a stage", async (t) => {
   assert.equal((await w.dashboard()).tickets[0].stage, "Verify");
 });
 
+test("the passthrough cannot choose another chat", async (t) => {
+  const w = await worktree(t);
+  const refused = await w.call("paseo_progress", { args: ["--chat", "other", "show"] });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text!, /Do not pass --chat/);
+  const worktreeFlag = await w.call("paseo_progress", { args: ["--worktree", "show"] });
+  assert.equal(worktreeFlag.isError, true);
+  assert.match(worktreeFlag.text!, /--worktree/);
+});
+
 test("the skill loads every tool in one search", async () => {
   const skill = await readFile(new URL("../skills/paseo-progress/SKILL.md", import.meta.url), "utf8");
   const query = /^select:(.+)$/m.exec(skill)?.[1].split(",");
@@ -261,6 +271,30 @@ test("the skill loads every tool in one search", async () => {
     PROGRESS_TOOL_NAMES.map((name) => `mcp__paseo__${name}`),
   );
   assert.match(skill, new RegExp(`\`max_results\` ${PROGRESS_TOOL_NAMES.length} `));
+});
+
+test("a title that looks like a scope flag stays the title of this chat", async (t) => {
+  const w = await worktree(t);
+  assert.equal((await w.call("progress_start", { title: "--chat" })).isError, false);
+  assert.equal((await w.dashboard()).run?.title, "--chat");
+});
+
+test("files-from stays an option when the title is positional data", async (t) => {
+  const w = await worktree(t);
+  const from = await mkdtemp(join(tmpdir(), "progress-files-from-"));
+  t.after(() => rm(from, { recursive: true, force: true }));
+  await writeFile(join(w.directory, "note.txt"), "cwd");
+  await writeFile(join(from, "note.txt"), "from-folder");
+  assert.equal((await w.call("progress_start", { title: "Files" })).isError, false);
+  assert.equal((await w.call("progress_deliverable_add", { title: "--worktree", target: "note.txt", filesFrom: from, kind: "file" })).isError, false);
+  const slash = (path: string) => path.replaceAll("\\", "/");
+  const added = (await w.dashboard()).deliverables.find((item) => item.title === "--worktree");
+  assert.notEqual(added?.path, "note.txt");
+  assert.equal(added?.path?.replaceAll("\\", "/").includes(slash(from)), true);
+  const via = await w.call("paseo_progress", { args: ["deliverable", "add", "--kind=file", "--", "--chat", "note.txt"], filesFrom: from });
+  assert.equal(via.isError, false, via.text);
+  const second = (await w.dashboard()).deliverables.find((item) => item.title === "--chat");
+  assert.equal(second?.path?.replaceAll("\\", "/").includes(slash(from)), true);
 });
 
 test("tools describe themselves with the command's help text", () => {

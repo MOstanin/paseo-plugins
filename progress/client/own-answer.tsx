@@ -16,8 +16,9 @@ interface OwnAnswerProps {
   button: ButtonFill;
   question: Question;
   workspaceId: string;
-  // The worktree root, where the question's progress is kept.
-  root: string;
+  hostId?: string;
+  // The chat whose dashboard holds this question.
+  chatId?: string;
   onCopy(answer: string): void;
   onSent(): void;
 }
@@ -26,8 +27,8 @@ interface OwnAnswerProps {
 const drafts = new Map<string, string>();
 
 // A field of its own per question: one half-written for another question must not go out for this one.
-export function draftKey(workspaceId: string, question: Question): string {
-  return `${workspaceId}:${question.askedAt}:${question.id}:${question.agentId ?? ""}`;
+export function draftKey(hostId: string, agentId: string, question: Question): string {
+  return `${hostId}:${agentId}:${question.askedAt}:${question.id}:${question.agentId ?? ""}`;
 }
 
 // A text field under the choices, for an answer none of them fits.
@@ -38,8 +39,8 @@ export function OwnAnswer(props: OwnAnswerProps) {
 
 // Send when the agent that asked can be reached from this workspace; see SendOrCopy.
 function OwnAnswerFor({ agentId, ...props }: OwnAnswerProps & { agentId: string }) {
-  const { question, workspaceId, root, onSent } = props;
-  const { send } = useSendAnswer({ workspaceId, root });
+  const { question, workspaceId, chatId = "", onSent } = props;
+  const { send } = useSendAnswer({ workspaceId, agentId: chatId });
   const here = useAgent(agentId, (agent) => agent.workspaceId === workspaceId);
   if (!here) return <OwnAnswerField {...props} />;
   return (
@@ -60,12 +61,13 @@ function OwnAnswerField({
   colors,
   button,
   question,
-  workspaceId,
+  hostId = "",
+  chatId = "",
   onCopy,
   onSend,
-}: Omit<OwnAnswerProps, "onSent" | "root"> & { onSend?(words: string, clear: () => void): void }) {
+}: Omit<OwnAnswerProps, "onSent"> & { onSend?(words: string, clear: () => void): void }) {
   const { messages: m } = useProgressLanguage();
-  const key = draftKey(workspaceId, question);
+  const key = draftKey(hostId, chatId, question);
   const [words, setWords] = useState(() => drafts.get(key) ?? "");
   // Set only to move the cursor after an edit on a phone; the keyboard owns it otherwise.
   const [cursor, setCursor] = useState<number | null>(null);

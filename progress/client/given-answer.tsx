@@ -11,15 +11,15 @@ interface GivenAnswerProps {
   button: ButtonFill;
   question: Question;
   workspaceId: string;
-  // The worktree root, where the question's progress is kept.
-  root: string;
+  // The chat whose dashboard holds this question.
+  chatId?: string;
 }
 
 // What became of the answer given: who has it, or what it waits for. A choice
 // that went out already says so on its button.
-export function GivenAnswerRow({ colors, button, question, workspaceId, root }: GivenAnswerProps) {
+export function GivenAnswerRow({ colors, button, question, workspaceId, chatId = "" }: GivenAnswerProps) {
   const { messages: m } = useProgressLanguage();
-  const { send, cancel } = useSendAnswer({ workspaceId, root });
+  const { send, cancel } = useSendAnswer({ workspaceId, agentId: chatId });
   const { given } = question;
   if (!given || (given.state === "sent" && "choice" in given.answer)) return null;
   const { answer, state } = given;

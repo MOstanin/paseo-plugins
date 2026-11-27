@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AnswerQueue, RETRY_MS, whenWorkingFrom } from "./server/answers";
 import { handleGetAttention, handleGetDashboard, handleListFolders, handleMarkPanelOpened, handleSetHistoryFolder } from "./server/dashboard";
 import { handleInstallLauncher, handleLauncherStatus } from "./server/launcher";
-import { handleCanOpenOnHost, handleOpenDeliverable, handlePreviewDeliverable, handleReadDeliverablePiece } from "./server/open";
+import { handleCanOpenOnHost, handleOpenDeliverable, handlePreviewDeliverable, handleReadDeliverablePiece, handleResolveDeliverablePath } from "./server/open";
 import { mirrorQuestionMode } from "./server/question-mode";
 import { handleInstallSkill, handleReadSkill, handleSkillStatus, repairSkill } from "./server/skill";
 import { attachProgressTools, handleToolsStatus } from "./server/tool";
@@ -25,6 +25,7 @@ import {
   openDeliverable,
   previewDeliverable,
   readDeliverablePiece,
+  resolveDeliverablePath,
   sendAnswer,
   setHistoryFolder,
 } from "./shared/rpc";
@@ -55,6 +56,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(canOpenOnHost, handleCanOpenOnHost);
   server.handle(previewDeliverable, handlePreviewDeliverable);
   server.handle(readDeliverablePiece, handleReadDeliverablePiece);
+  server.handle(resolveDeliverablePath, handleResolveDeliverablePath);
   server.handle(getSkillStatus, handleSkillStatus);
   server.handle(installSkill, handleInstallSkill);
   server.handle(readSkill, handleReadSkill);

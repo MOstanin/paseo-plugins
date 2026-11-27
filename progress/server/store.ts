@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, normalize, resolve } from "node:path";
+import { basename, join, normalize, resolve, sep } from "node:path";
 import { latestRun, parseProgress } from "../shared/dashboard.ts";
 import { hasGitEntry, inGitFolder, outside } from "./paths.ts";
 import { makeFoldersIn, runProgram, writeFileIn } from "./system.ts";
@@ -94,7 +94,7 @@ export function checkFolder(raw: string): { folder: string } | { error: string }
   const folder = normalize(trimmed);
   if (outside(folder) || folder === ".") return { error: "Choose a folder inside the repo" };
   if (inGitFolder(folder)) return { error: "Choose a folder outside .git" };
-  return { folder };
+  return { folder: folder.split(sep).join("/") };
 }
 
 // Starts or stops saving runs for the whole repo. Files already saved stay.
@@ -115,7 +115,7 @@ export async function setHistoryFolder(root: string, raw: string | null): Promis
 // "20261001-064512-warn-when-scratch.jsonl": when the run started, then its
 // title as it was at the start, so the name never changes and two runs never
 // share one.
-export function runFileName(startedAt: string, title: string): string {
+export function runFileName(startedAt: string, title: string, chatId?: string): string {
   const stamp = startedAt
     .replace(/\.\d+Z$/, "")
     .replace(/[-:]/g, "")
@@ -126,7 +126,9 @@ export function runFileName(startedAt: string, title: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
     .slice(0, 60);
-  return `${stamp}${slug ? `-${slug}` : ""}.jsonl`;
+  // Same chat and start keep one file. Another chat in the same second does not share it.
+  const mark = chatId ? createHash("sha256").update(`${chatId}\0${startedAt}`).digest("hex").slice(0, 8) : "";
+  return `${stamp}${slug ? `-${slug}` : ""}${mark ? `-${mark}` : ""}.jsonl`;
 }
 
 // After each change: when the repo saves runs, rewrite the current run's file
@@ -144,7 +146,7 @@ export async function saveRunCopy(root: string, text: string): Promise<void> {
   // The saved-runs folder in the real worktree, made one step at a time. None
   // when any step is a link or a file: a cloned repo can commit a link that
   // leads out of it.
-  const directory = await makeFoldersIn(await realpath(root), folder);
+  const directory = await makeFoldersIn(await realpath(root), folder.split("/").join(sep));
   if (!directory) return;
   // A rename replaces a link at the run's file instead of writing through it.
   await writeFileIn(directory, runFileName(start.event.ts, start.event.title), `${lines.join("\n")}\n`, { atomic: true });

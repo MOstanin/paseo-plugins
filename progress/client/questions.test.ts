@@ -118,13 +118,17 @@ test("the text on the question card can be selected: the options' labels and con
 });
 
 test("an HTML file on a question links to its full path, so pressing it opens Paseo's preview in a tab on desktop and phones", () => {
-  for (const platform of ["web", "ios", "android"]) {
-    const tree = renderQuestion({ ...question, files: [{ path: "report/index.html" }, { path: "notes.md" }] }, platform);
-    const targets = collect(tree, "Markdown")
+  const page = { path: "report/index.html", tab: true, absolute: "/repo/report/index.html" };
+  const targets = (platform: string, files: Record<string, unknown>[]) => {
+    const tree = renderQuestion({ ...question, files }, platform);
+    return collect(tree, "Markdown")
       .map((element) => /^\[[^\]]*\]\((\/repo\/[^)]*)\)$/.exec(String(element.props.children))?.[1])
       .filter(Boolean);
-    assert.deepEqual(targets, ["/repo/report/index.html"], platform);
+  };
+  for (const platform of ["web", "ios", "android"]) {
+    assert.deepEqual(targets(platform, [page, { path: "notes.md" }]), ["/repo/report/index.html"], platform);
   }
+  assert.deepEqual(targets("web", [{ path: "report/index.html" }, { path: "notes.md" }]), [], "an unverified page is not given a guessed path");
 });
 
 function buttons(tree: unknown): string[] {

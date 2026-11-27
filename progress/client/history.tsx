@@ -13,14 +13,14 @@ type Colors = PluginWorkspacePanelProps["theme"]["colors"];
 
 // Run history stays on this computer unless the repo opts in. This quiet row
 // is the only place that changes it; nothing in the repo changes until then.
-export function HistoryRow({ colors, workspaceId, directory, savedTo }: { colors: Colors; workspaceId: string; directory: string; savedTo: string | null }) {
+export function HistoryRow({ colors, workspaceId, agentId, savedTo }: { colors: Colors; workspaceId: string; agentId: string; savedTo: string | null }) {
   const { messages: m } = useProgressLanguage();
   const [picking, setPicking] = useState(false);
   const set = useRpc(setHistoryFolder);
   const queryClient = useQueryClient();
   const toast = useToast();
   const mutation = useMutation({
-    mutationFn: (folder: string | null) => set({ workspaceId, workspaceDirectory: directory, folder }),
+    mutationFn: (folder: string | null) => set({ workspaceId, agentId, folder }),
     onSuccess: ({ savedTo: next }) => {
       queryClient.invalidateQueries({ queryKey: ["progress", "dashboard"] });
       toast.show(next ? m.historySaved(next) : m.historyStopped, { variant: "success" });
@@ -79,7 +79,7 @@ export function HistoryRow({ colors, workspaceId, directory, savedTo }: { colors
         key={picking ? "open" : "closed"}
         colors={colors}
         workspaceId={workspaceId}
-        directory={directory}
+        agentId={agentId}
         open={picking}
         start={savedTo ?? ""}
         onClose={() => setPicking(false)}
@@ -101,7 +101,7 @@ function parentOf(path: string): string {
 function FolderPicker({
   colors,
   workspaceId,
-  directory,
+  agentId,
   open,
   start,
   onClose,
@@ -109,7 +109,7 @@ function FolderPicker({
 }: {
   colors: Colors;
   workspaceId: string;
-  directory: string;
+  agentId: string;
   open: boolean;
   // The folder chosen so far; browsing starts in the folder that holds it.
   start: string;
@@ -121,8 +121,8 @@ function FolderPicker({
   const [naming, setNaming] = useState<string | null>(null);
   const list = useRpc(listFolders);
   const listed = useQuery({
-    queryKey: ["progress", "folders", workspaceId, directory, at],
-    queryFn: () => list({ workspaceId, workspaceDirectory: directory, folder: at }),
+    queryKey: ["progress", "folders", workspaceId, agentId, at],
+    queryFn: () => list({ workspaceId, agentId, folder: at }),
     enabled: open,
   });
   const join = (name: string) => (at ? `${at}/${name}` : name);

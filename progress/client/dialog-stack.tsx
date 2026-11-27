@@ -12,7 +12,13 @@ import { TicketStoryView } from "./ticket-dialog";
 import { ProgressLanguageProvider } from "./language";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
-type AttachmentContext = { workspaceId: string; workspaceDirectory: string; navigation?: PluginWorkspacePanelProps["navigation"] };
+type AttachmentContext = {
+  workspaceId: string;
+  hostId?: string;
+  agentId?: string;
+  workspaceDirectory: string;
+  navigation?: PluginWorkspacePanelProps["navigation"];
+};
 
 // What the dialog is showing. A preview keeps the files beside it for Previous and Next,
 // and whether its image fills the window. `leftFullScreen` puts focus back on the
@@ -49,7 +55,7 @@ export function StackedDialog({
 }) {
   // Paseo's Modal keeps drawing its content while it fades out, so closing keeps the steps.
   const [steps, setSteps] = useState<Step[]>(root ? [root] : []);
-  const rootKey = root ? stepKey(root) : null;
+  const rootKey = root ? stepKey(root, context) : null;
   const [stepsFor, setStepsFor] = useState(rootKey);
   if (stepsFor !== rootKey) {
     setStepsFor(rootKey);
@@ -66,7 +72,7 @@ export function StackedDialog({
   const openAttachment = (attachment: Attachment, from: Attachment[]) => {
     group.current = from;
     // A link or a page opens outside the dialog; close first so it isn't left behind it.
-    if (attachment.url || isPage(attachment)) onClose();
+    if (attachment.url || (isPage(attachment) && attachment.tab !== false)) onClose();
     void opener.open(attachment);
   };
   // Opens the agent's chat in its workspace, with the dialog out of the way.
@@ -123,6 +129,8 @@ export function StackedDialog({
                 colors={colors}
                 attachment={preview.attachment}
                 workspaceId={context.workspaceId}
+                hostId={context.hostId ?? ""}
+                agentId={context.agentId}
                 workspaceDirectory={context.workspaceDirectory}
                 onOpenOnHost={() => {
                   onClose();
@@ -170,6 +178,8 @@ export function StackedDialog({
                     now={now}
                     root={context.workspaceDirectory}
                     workspaceId={context.workspaceId}
+                    hostId={context.hostId ?? ""}
+                    chatId={context.agentId ?? ""}
                     onCopy={(letter) => {
                       void copy(question, letter);
                       onClose();
@@ -189,6 +199,8 @@ export function StackedDialog({
   );
 }
 
-function stepKey(step: Step): string {
-  return step.kind === "preview" ? `preview:${step.attachment.ref}` : `${step.kind}:${step.id}`;
+function stepKey(step: Step, context: AttachmentContext): string {
+  if (step.kind !== "preview") return `${step.kind}:${step.id}`;
+  const file = step.attachment;
+  return `preview:${context.hostId ?? ""}:${context.agentId ?? ""}:${file.ref}:${file.revision ?? ""}`;
 }

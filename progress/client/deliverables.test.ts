@@ -9,7 +9,14 @@ const directory = fileURLToPath(new URL("..", import.meta.url));
 type Element = { type: unknown; props: Record<string, any> };
 
 const Markdown = () => null;
-const deliverable = (id: string, path: string) => ({ id, title: id, path, kind: "file", addedAt: "2026-10-30T00:00:00Z" });
+const deliverable = (id: string, path: string, checked?: { absolute: string }) => ({
+  id,
+  title: id,
+  path,
+  kind: "file",
+  addedAt: "2026-10-30T00:00:00Z",
+  ...(checked ? { tab: true, absolute: checked.absolute } : {}),
+});
 
 function linkTargets(platform: string, deliverables = [deliverable("D1", "docs/My spec (v2).pdf"), deliverable("D2", "docs/notes.md")]): string[] {
   let messages: unknown;
@@ -43,18 +50,24 @@ function linkTargets(platform: string, deliverables = [deliverable("D1", "docs/M
 }
 
 test("a PDF deliverable's tab button opens its full path, on iPhone, iPad and desktop", () => {
-  assert.deepEqual(linkTargets("ios"), ["/repo/docs/My%20spec%20%28v2%29.pdf"]);
-  assert.deepEqual(linkTargets("web"), ["/repo/docs/My%20spec%20%28v2%29.pdf"]);
+  const pdf = deliverable("D1", "docs/My spec (v2).pdf", { absolute: "/repo/docs/My spec (v2).pdf" });
+  const notes = deliverable("D2", "docs/notes.md");
+  assert.deepEqual(linkTargets("ios", [pdf, notes]), ["/repo/docs/My%20spec%20%28v2%29.pdf"]);
+  assert.deepEqual(linkTargets("web", [pdf, notes]), ["/repo/docs/My%20spec%20%28v2%29.pdf"]);
+  assert.deepEqual(linkTargets("web", [deliverable("D1", "docs/My spec (v2).pdf"), notes]), [], "an unverified file is not given a guessed path");
 });
 
 test("Android draws no tab button", () => {
-  assert.deepEqual(linkTargets("android"), []);
+  const pdf = deliverable("D1", "docs/My spec (v2).pdf", { absolute: "/repo/docs/My spec (v2).pdf" });
+  assert.deepEqual(linkTargets("android", [pdf, deliverable("D2", "docs/notes.md")]), []);
 });
 
 test("an HTML deliverable's row links to its full path, so pressing it opens Paseo's preview in a tab on desktop and phones", () => {
+  const page = deliverable("D1", "report/My report.html", { absolute: "/repo/report/My report.html" });
   for (const platform of ["web", "ios", "android"]) {
-    assert.deepEqual(linkTargets(platform, [deliverable("D1", "report/My report.html")]), ["/repo/report/My%20report.html"], platform);
+    assert.deepEqual(linkTargets(platform, [page]), ["/repo/report/My%20report.html"], platform);
   }
+  assert.deepEqual(linkTargets("web", [deliverable("D1", "report/My report.html")]), [], "an unverified page is not given a guessed path");
 });
 
 test("in a browser a page row's press clicks its hidden link once, and the click it sends back to the row is no second press", () => {

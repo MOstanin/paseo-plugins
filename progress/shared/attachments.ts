@@ -10,16 +10,47 @@ export interface Attachment {
   title: string;
   path?: string;
   url?: string;
+  // The checkout this path was recorded in, when it is not the chat's primary.
+  origin?: string;
+  originId?: string;
+  // The file on this computer, filled in by the server. A tab opens only when `tab` is true.
+  absolute?: string;
+  tab?: boolean;
+  unavailable?: boolean;
+  // File stat from the panel. Not the checkout id in `originId`.
+  revision?: string;
   // What the agent said a deliverable is. Other attachments don't have one.
   kind?: Deliverable["kind"];
 }
 
-export function deliverableAttachment(deliverable: Deliverable): Attachment {
-  return { ref: deliverable.id, title: deliverable.title, path: deliverable.path, url: deliverable.url, kind: deliverable.kind };
+// Chat metadata stays off the object until the server records it. `url: undefined`
+// stays, because older comparisons include that key. `tab: false` stays too.
+function present<T extends Record<string, unknown>>(value: T): T {
+  const next = { ...value };
+  for (const key of ["origin", "originId", "absolute", "tab", "unavailable", "revision"] as const) {
+    if (next[key] === undefined) delete next[key];
+  }
+  return next;
 }
 
-function fileAttachment(ref: string, file: FileLink): Attachment {
-  return {
+export function deliverableAttachment(deliverable: Deliverable): Attachment {
+  return present({
+    ref: deliverable.id,
+    title: deliverable.title,
+    path: deliverable.path,
+    url: deliverable.url,
+    origin: deliverable.origin,
+    originId: deliverable.originId,
+    absolute: deliverable.absolute,
+    tab: deliverable.tab,
+    unavailable: deliverable.unavailable,
+    revision: deliverable.revision,
+    kind: deliverable.kind,
+  });
+}
+
+function fileAttachment(ref: string, file: FileLink & Pick<Attachment, "absolute" | "tab" | "unavailable" | "revision">): Attachment {
+  return present({
     ref,
     title:
       file.label ??
@@ -30,7 +61,13 @@ function fileAttachment(ref: string, file: FileLink): Attachment {
       "",
     path: file.path,
     url: file.url,
-  };
+    origin: file.origin,
+    originId: file.originId,
+    absolute: file.absolute,
+    tab: file.tab,
+    unavailable: file.unavailable,
+    revision: file.revision,
+  });
 }
 
 export function questionAttachments(question: Question): Attachment[] {
@@ -161,7 +198,14 @@ export function splitRef(ref: string): { base: string; inner: string } {
 
 export function folderAttachments(folder: Attachment, entries: FolderEntry[]): Attachment[] {
   const base = folder.path === "./" ? "" : (folder.path ?? "").replace(/[\\/]*$/, "/");
-  return entries.map((entry) => ({ ref: entryRef(folder.ref, entry.name), title: entry.name, path: `${base}${entry.name}${entry.folder ? "/" : ""}` }));
+  return entries.map((entry) => ({
+    ref: entryRef(folder.ref, entry.name),
+    title: entry.name,
+    path: `${base}${entry.name}${entry.folder ? "/" : ""}`,
+    origin: folder.origin,
+    // A child is opened through the recorded folder, never as its own tab target.
+    tab: false,
+  }));
 }
 
 // Whether the preview dialog can show it. Only a browser draws SVG, plays video
@@ -171,7 +215,8 @@ export function canPreview(attachment: Attachment, where: { browser: boolean }):
   if (!attachment.path) return false;
   if (isFolder(attachment)) return true;
   const kind = previewKind(attachment.path);
-  if (kind === "html") return false;
+  // A page in the primary checkout opens in a tab. Anywhere else, the preview shows its source.
+  if (kind === "html") return attachment.tab === false;
   if (kind === "video" || kind === "pdf" || (kind === "image" && extension(attachment.path) === ".svg")) return where.browser;
   return kind !== null;
 }
